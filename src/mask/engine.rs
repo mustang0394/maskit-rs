@@ -301,8 +301,8 @@ pub struct CustomWords {
     pub ac: Option<AhoCorasick>,
     /// 单字词/整词开关（两侧加边界）
     pub single_or_whole: std::collections::HashSet<String>,
-    /// re: 前缀的正则词（regex → 失败回退 fancy-regex，D7 第 6 条）
-    pub regex_words: Vec<(String, String, CompiledUserRegex)>,
+    /// 正则词通道（`re:` 前缀词 + 配置级 `custom_regexes`），按来源区分是否受开关约束
+    pub regex_words: Vec<RegexWord>,
     pub disabled_labels: std::collections::HashSet<String>,
     pub disabled_words: std::collections::HashMap<String, std::collections::HashSet<String>>,
 }
@@ -313,14 +313,86 @@ pub enum CompiledUserRegex {
     Fancy(fancy_regex::Regex),
 }
 
+/// 正则词来源：`CustomWord` 受「启用」开关约束，`CustomRegex`（配置级正则）不受。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegexSource {
+    CustomWord,
+    CustomRegex,
+}
+
+/// 一条已编译的正则词。
+///
+/// 保留 `raw`（含 `re:` 前缀的完整词）是必需的：开关表里的键是**原始词**，
+/// 只存 strip 后的 pattern 就永远匹配不上禁用项 —— 这正是「re: 词取消勾选无效」
+/// 的根因之一。
+pub struct RegexWord {
+    /// 原始词（`re:` 词为完整词含前缀；配置级正则为 `name`）
+    pub raw: String,
+    /// 去前缀后的 pattern
+    pub pattern: String,
+    /// 词表里的 raw label（不归一；配置级正则为 `safe_label(name)`）
+    pub label: String,
+    pub source: RegexSource,
+    pub compiled: CompiledUserRegex,
+}
+
+/// 开关查表用的键：空 label 与前端一致视为 `TERM`。
+///
+/// 依赖 `Config::normalized()` 已把开关表里的空串键折成 `TERM`
+/// （config.rs `canonicalize_sensitive_switch_keys`）。手工构造 `Config` 直接调
+/// `CustomWords::build` 的测试必须先 `normalized()`，否则旧 `""` 键不生效。
+fn switch_key(label: &str) -> &str {
+    if label.is_empty() {
+        "TERM"
+    } else {
+        label
+    }
+}
+
+/// 构建期 / 匹配期共用的启用判断。
+fn word_enabled_with(
+    disabled_labels: &std::collections::HashSet<String>,
+    disabled_words: &std::collections::HashMap<String, std::collections::HashSet<String>>,
+    word: &str,
+    label: &str,
+) -> bool {
+    let key = switch_key(label);
+    if disabled_labels.contains(key) {
+        return false;
+    }
+    if let Some(set) = disabled_words.get(key) {
+        if set.contains(word) {
+            return false;
+        }
+    }
+    true
+}
+
 impl CustomWords {
     pub fn build(cfg: &Config) -> Self {
+        // 禁用集合先算出来：**构建期**就把禁用词剔掉，而不是等匹配期 `continue`。
+        // 匹配期过滤有两个坑（均已实测）：
+        //   1) `re:` 正则词走的是另一条通道，匹配期判断漏掉就永远不生效；
+        //   2) AhoCorasick 的 LeftmostLongest 会先消费禁用长词，`continue` 之后
+        //      无法回退去匹配同位置的启用短词 —— 禁用 `FooBar` 会让 `Foo` 在
+        //      "FooBar" 里彻底失效（禁用词遮挡启用词）。
+        // 构建期过滤后，patterns / ac / lower_index / single_or_whole / regex_words
+        // 全部来自同一份「启用中的词」，索引天然对齐。
+        let disabled_labels: std::collections::HashSet<String> =
+            cfg.mask.sensitive_disabled.iter().cloned().collect();
+        let disabled_words: std::collections::HashMap<String, std::collections::HashSet<String>> =
+            cfg.mask
+                .sensitive_word_disabled
+                .iter()
+                .map(|(label, words)| (label.clone(), words.iter().cloned().collect()))
+                .collect();
         let mut words: Vec<(String, String)> = cfg
             .mask
             .custom_words
             .iter()
             .map(|(w, l)| (w.clone(), l.clone()))
             .filter(|(w, _)| !w.is_empty() && w.chars().count() <= 200)
+            .filter(|(w, l)| word_enabled_with(&disabled_labels, &disabled_words, w, l))
             .collect();
         // 长词优先
         words.sort_by(|a, b| {
@@ -350,7 +422,13 @@ impl CustomWords {
                         Err(_) => continue, // 坏词跳过，不阻断其他词
                     },
                 };
-                regex_words.push((pat.to_string(), l.clone(), compiled));
+                regex_words.push(RegexWord {
+                    raw: w.clone(),
+                    pattern: pat.to_string(),
+                    label: l.clone(),
+                    source: RegexSource::CustomWord,
+                    compiled,
+                });
             }
         }
         // 配置里的自定义正则（{name, pattern}）：与 `re:` 词同一通道，
@@ -379,7 +457,13 @@ impl CustomWords {
                     }
                 },
             };
-            regex_words.push((cr.pattern.clone(), label, compiled));
+            regex_words.push(RegexWord {
+                raw: cr.name.clone(),
+                pattern: cr.pattern.clone(),
+                label,
+                source: RegexSource::CustomRegex,
+                compiled,
+            });
         }
         // 需要加边界的词：① 单字词（防「密」吃掉「密码」）
         //               ② 用户显式开启整词匹配的词（`sensitive_word_whole`）
@@ -403,14 +487,6 @@ impl CustomWords {
             }
         }
         let single_or_whole = boundary_set;
-        let disabled_labels: std::collections::HashSet<String> =
-            cfg.mask.sensitive_disabled.iter().cloned().collect();
-        let disabled_words: std::collections::HashMap<String, std::collections::HashSet<String>> =
-            cfg.mask
-                .sensitive_word_disabled
-                .iter()
-                .map(|(label, words)| (label.clone(), words.iter().cloned().collect()))
-                .collect();
         let mut lower_index = std::collections::HashMap::with_capacity(words.len());
         for (i, (w, _)) in words.iter().enumerate() {
             lower_index.entry(w.to_lowercase()).or_insert(i);
@@ -446,16 +522,13 @@ impl CustomWords {
         store.seed_custom_words(&self.enabled_words());
     }
 
+    /// 该词是否启用。
+    ///
+    /// 单键查表的前提是开关表已规范化（`Config::normalized()` 把空串键折成
+    /// `TERM`）；拿手工构造、未 normalized 的 `Config` 调 `build` 的测试必须先
+    /// `normalized()`，否则旧的 `""` 键不生效。
     pub fn word_enabled(&self, word: &str, label: &str) -> bool {
-        if self.disabled_labels.contains(label) {
-            return false;
-        }
-        if let Some(set) = self.disabled_words.get(label) {
-            if set.contains(word) {
-                return false;
-            }
-        }
-        true
+        word_enabled_with(&self.disabled_labels, &self.disabled_words, word, label)
     }
 }
 
@@ -711,6 +784,82 @@ impl<'a> MaskCtx<'a> {
         // 本次 mask 调用命中的原文（用于 last_hits 登记，避免扫全量 fwd）
         let mut hit_acc: std::collections::HashSet<String> = std::collections::HashSet::new();
 
+        // 0. Telegram Bot Token：必须最先整段处理。
+        //
+        // 为什么不能等到第 3 步：
+        //   - 第 1 步前缀规则会先把 secret 里出现的 sk-/ghp_ 片段切成 API_KEY；
+        //   - 第 2 步自定义词可能先把 bot_id 换掉，导致 35 位 secret 原样上行；
+        //   - 两者都会让本规则再也匹配不到完整 token（block 策略也会失效）。
+        // 关闭时零分支：行为与改动前完全一致。
+        if rules::rule_enabled("TG_BOT_TOKEN", &self.cfg.mask.builtin_rules) {
+            let ph_rx = placeholder::placeholder_rx();
+            let mut spans: Vec<(usize, usize, String)> = Vec::new();
+            let mut token_of: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            // 外层凭据（CONNSTR / SECRET）若严格包含某个 TG token，必须**在这里**
+            // 整段处理：让到第 3 步会被第 1 步前缀遍 / 第 2 步自定义词先拆开
+            // （占位符会把外层匹配切断，密码前后缀残留、外层 block 不触发）。
+            // 收集只做一次（O(规则数 × N)），包含判定走二分，避免 O(T×N)。
+            let creds = rules::credential_index(&out, &self.cfg.mask.builtin_rules);
+            let mut used_creds: Vec<usize> = Vec::new();
+            let mut items: Vec<(usize, usize, &'static str)> = Vec::new();
+            for (s, e) in rules::tg_token_spans(&out) {
+                match creds.find(s, e) {
+                    Some(i) => {
+                        if !used_creds.contains(&i) {
+                            used_creds.push(i);
+                        }
+                    }
+                    None => items.push((s, e, "TG_BOT_TOKEN")),
+                }
+            }
+            for i in used_creds {
+                let c = creds.spans[i];
+                items.push((c.start, c.end, c.label));
+            }
+            items.sort_by_key(|(s, _, _)| *s);
+            // 去掉互相重叠的项（splice 要求区间不重叠）：先到者胜。
+            let mut kept: Vec<(usize, usize, &'static str)> = Vec::with_capacity(items.len());
+            for it in items {
+                if kept.last().map(|p| it.0 < p.1).unwrap_or(false) {
+                    continue;
+                }
+                kept.push(it);
+            }
+            for (s, e, label) in kept {
+                let orig = &out[s..e];
+                if ph_rx.is_match(orig) {
+                    continue;
+                }
+                // 先策略、后登记：Allow 不登记映射、不计 hit；Block 记 outcome 后照常脱敏。
+                match self.policy(orig, label) {
+                    Policy::Allow | Policy::Warn => continue,
+                    Policy::Block | Policy::Mask => {}
+                }
+                if !token_of.contains_key(orig) {
+                    let token = {
+                        if self.store.get(&self.sid).is_none() {
+                            self.store.new_session(&self.sid);
+                        }
+                        let mut session = self.store.get_mut(&self.sid).unwrap();
+                        self.store.remember(&mut session, orig, label, &taken);
+                        session.fwd.get(orig).cloned().unwrap_or_default()
+                    };
+                    if token.is_empty() {
+                        continue;
+                    }
+                    token_of.insert(orig.to_string(), token);
+                }
+                if let Some(tok) = token_of.get(orig) {
+                    spans.push((s, e, tok.clone()));
+                }
+            }
+            if !spans.is_empty() {
+                hit_acc.extend(token_of.into_keys());
+                out = splice_spans(&out, &spans);
+            }
+        }
+
         // 1. 前缀规则
         if rules::rule_enabled("API_KEY", &self.cfg.mask.builtin_rules) {
             if let Some(rx) = self.prefix_rx().cloned() {
@@ -836,7 +985,16 @@ impl<'a> MaskCtx<'a> {
                     continue;
                 }
                 // 语义校验
-                if !rules::semantic_check(rule.label, orig, &out, m0, &caps) {
+                if !rules::semantic_check_with(
+                    rule.label,
+                    orig,
+                    &out,
+                    m0,
+                    &caps,
+                    rules::CheckOptions {
+                        ipv4_skip_net_broadcast: self.cfg.mask.ipv4_skip_net_broadcast,
+                    },
+                ) {
                     // CONNSTR 被否决 → 记下「匹配串 + authority 尾部」作为 EMAIL 的
                     // 豁免区（该段不会被替换，后续规则看到的仍是同一段文本）。
                     if rule.exempt_on_reject && exempt_conn.len() < 512 {
@@ -1089,9 +1247,16 @@ impl<'a> MaskCtx<'a> {
                 out = new_out;
             }
         }
-        // 2b. 正则词（re: 前缀）
-        for (_pat, label, compiled) in &self.custom.regex_words {
-            match compiled {
+        // 2b. 正则词（re: 前缀词 + 配置级 custom_regexes）
+        for rw in &self.custom.regex_words {
+            // 构建期已把禁用词剔出词表；这里再判一次是防御（防止将来有人绕过
+            // build 直接构造 CustomWords）。配置级正则没有开关，不受影响。
+            if rw.source == RegexSource::CustomWord && !self.custom.word_enabled(&rw.raw, &rw.label)
+            {
+                continue;
+            }
+            let label = &rw.label;
+            match &rw.compiled {
                 CompiledUserRegex::Linear(rx) => {
                     let origs: Vec<String> = rx
                         .find_iter(&out)
@@ -1580,6 +1745,293 @@ mod tests {
         let (out, outcome) = mask_with_outcome(&parts, "电话13812345678");
         assert_eq!(out, "电话13812345678");
         assert!(outcome.warned_labels.contains("PHONE"));
+    }
+
+    /// Telegram token 必须整段归 TG：secret 以 sk- 开头时不能被第 1 步前缀遍抢走。
+    #[test]
+    fn telegram_token_wins_over_secret_prefixes() {
+        let parts = test_ctx(&[]);
+        let secret = format!("sk-{}", "0".repeat(32)); // 3+32 = 35
+        let token = format!("123456789:{secret}");
+        let text = format!("token {token} end");
+        let masked = mask_with(&parts, &text);
+        assert!(masked.contains("{{TGBOTTOKEN_"), "必须归 TG 标签: {masked}");
+        assert!(!masked.contains("sk-"), "secret 不得留片段: {masked}");
+        assert_eq!(restore_with(&parts, &masked), text);
+    }
+
+    /// bot_id 被配成自定义词、且 secret 前缀命中 AA 时，仍必须整段归 TG。
+    #[test]
+    fn telegram_token_not_split_by_custom_words() {
+        let mut parts = test_ctx(&[("123456789", "BOTID")]);
+        parts.0.mask.secret_prefixes = vec!["AA".into()];
+        parts.0 = parts.0.normalized();
+        parts.2 = CustomWords::build(&parts.0);
+        let secret = format!("AA{}", "x".repeat(33));
+        let token = format!("123456789:{secret}");
+        let text = format!("bot {token} end");
+        let masked = mask_with(&parts, &text);
+        assert!(masked.contains("{{TGBOTTOKEN_"), "必须整段归 TG: {masked}");
+        assert!(!masked.contains(&secret), "secret 不得原样上行: {masked}");
+        assert_eq!(restore_with(&parts, &masked), text);
+    }
+
+    /// 关闭 TG 规则后完全回退：同一文本改由第 1 步前缀遍处理（旧行为）。
+    #[test]
+    fn telegram_rule_disabled_falls_back_to_prefix_pass() {
+        let mut parts = test_ctx(&[]);
+        parts
+            .0
+            .mask
+            .builtin_rules
+            .insert("TG_BOT_TOKEN".into(), false);
+        let secret = format!("sk-{}", "0".repeat(32));
+        let token = format!("123456789:{secret}");
+        let masked = mask_with(&parts, &format!("token {token} end"));
+        assert!(
+            !masked.contains("{{TGBOTTOKEN_"),
+            "关闭后不得再出 TG 标签: {masked}"
+        );
+        assert!(
+            masked.contains("{{APIKEY_"),
+            "应由前缀规则接手（旧行为）: {masked}"
+        );
+    }
+
+    /// Telegram token 落在连接串密码里时，必须让外层 CONNSTR 整段遮盖：
+    /// 否则密码前后缀会残留、CONNSTR 的 block 也不会触发。
+    #[test]
+    fn telegram_token_inside_connstr_is_fully_covered() {
+        let parts = test_ctx(&[]);
+        let tg = format!("123456789:AA{}", "x".repeat(33));
+        let text = format!("postgres://u:pfx+{tg}+sfx@db.example/app");
+        let masked = mask_with(&parts, &text);
+        assert!(!masked.contains("pfx+"), "密码前缀不得残留: {masked}");
+        assert!(!masked.contains("+sfx"), "密码后缀不得残留: {masked}");
+        assert!(!masked.contains("123456789:AA"), "token 不得残留: {masked}");
+        assert_eq!(restore_with(&parts, &masked), text, "必须能完整还原");
+    }
+
+    /// 同上，但外层配置 block：必须记录 CONNSTR 的 blocked。
+    #[test]
+    fn telegram_token_inside_connstr_block_records_connstr() {
+        let mut parts = test_ctx(&[]);
+        parts
+            .0
+            .mask
+            .rule_actions
+            .insert("CONNSTR".into(), "block".into());
+        let tg = format!("123456789:AA{}", "x".repeat(33));
+        let text = format!("postgres://u:pfx+{tg}+sfx@db.example/app");
+        let (out, outcome) = mask_with_outcome(&parts, &text);
+        assert!(
+            outcome.blocked_labels.contains("CONNSTR"),
+            "外层 CONNSTR 的 block 必须触发: {:?}",
+            outcome.blocked_labels
+        );
+        assert!(!out.contains("pfx+"), "密码前缀不得残留: {out}");
+    }
+
+    /// 键值对凭据（SECRET）严格包含 TG 时同理：整段遮、不残留。
+    #[test]
+    fn telegram_token_inside_secret_is_fully_covered() {
+        let parts = test_ctx(&[]);
+        let tg = format!("123456789:AA{}", "x".repeat(33));
+        let text = format!("password=pfx+{tg}+sfx");
+        let masked = mask_with(&parts, &text);
+        assert!(!masked.contains("pfx+"), "密码前缀不得残留: {masked}");
+        assert!(!masked.contains("+sfx"), "密码后缀不得残留: {masked}");
+        assert!(!masked.contains("123456789:AA"), "token 不得残留: {masked}");
+        assert_eq!(restore_with(&parts, &masked), text);
+    }
+
+    /// 外层凭据的四种形态：只有前缀、只有后缀、两侧都有、与 token 完全相等。
+    #[test]
+    fn telegram_token_inside_connstr_edge_shapes() {
+        let parts = test_ctx(&[]);
+        let tg = format!("123456789:AA{}", "x".repeat(33));
+        let cases = [
+            format!("postgres://u:pfx+{tg}@db.example/app"), // 只有前缀
+            format!("postgres://u:{tg}+sfx@db.example/app"), // 只有后缀
+            format!("postgres://u:pfx+{tg}+sfx@db.example/app"), // 两侧都有
+            format!("postgres://u:{tg}@db.example/app"),     // 完全相等
+        ];
+        for text in cases {
+            let masked = mask_with(&parts, &text);
+            assert!(!masked.contains("pfx+"), "前缀残留: {text} -> {masked}");
+            assert!(!masked.contains("+sfx"), "后缀残留: {text} -> {masked}");
+            assert!(
+                !masked.contains("123456789:AA"),
+                "token 残留: {text} -> {masked}"
+            );
+            assert_eq!(restore_with(&parts, &masked), text, "必须能完整还原");
+        }
+    }
+
+    /// 同一形态在 SECRET 上再验一遍。
+    #[test]
+    fn telegram_token_inside_secret_edge_shapes() {
+        let parts = test_ctx(&[]);
+        let tg = format!("123456789:AA{}", "x".repeat(33));
+        for text in [
+            format!("password=pfx+{tg}"),
+            format!("password={tg}+sfx"),
+            format!("password=pfx+{tg}+sfx"),
+            format!("password={tg}"),
+        ] {
+            let masked = mask_with(&parts, &text);
+            assert!(!masked.contains("pfx+"), "前缀残留: {masked}");
+            assert!(!masked.contains("+sfx"), "后缀残留: {masked}");
+            assert!(!masked.contains("123456789:AA"), "token 残留: {masked}");
+            assert_eq!(restore_with(&parts, &masked), text);
+        }
+    }
+
+    /// 外层凭据 + secret 以 sk- 开头：第 1 步前缀遍不得把外层切开。
+    #[test]
+    fn telegram_token_with_sk_secret_inside_connstr() {
+        let mut parts = test_ctx(&[]);
+        parts
+            .0
+            .mask
+            .rule_actions
+            .insert("CONNSTR".into(), "block".into());
+        let tg = format!("123456789:sk-{}", "0".repeat(32));
+        let text = format!("postgres://u:pfx+{tg}+sfx@db.example/app");
+        let (out, outcome) = mask_with_outcome(&parts, &text);
+        assert!(!out.contains("pfx+"), "密码前缀残留: {out}");
+        assert!(!out.contains("+sfx"), "密码后缀残留: {out}");
+        assert!(!out.contains("sk-"), "secret 残留: {out}");
+        assert!(
+            outcome.blocked_labels.contains("CONNSTR"),
+            "外层 block 必须触发: {:?}",
+            outcome.blocked_labels
+        );
+    }
+
+    /// 外层凭据 + bot_id 被配成自定义词：第 2 步不得把外层切开。
+    #[test]
+    fn telegram_token_with_custom_word_bot_id_inside_connstr() {
+        let mut parts = test_ctx(&[("123456789", "BOTID")]);
+        parts.0 = parts.0.normalized();
+        parts.2 = CustomWords::build(&parts.0);
+        let tg = format!("123456789:AA{}", "x".repeat(33));
+        let text = format!("postgres://u:pfx+{tg}+sfx@db.example/app");
+        let masked = mask_with(&parts, &text);
+        assert!(!masked.contains("pfx+"), "密码前缀残留: {masked}");
+        assert!(!masked.contains("+sfx"), "密码后缀残留: {masked}");
+        assert!(!masked.contains("BOTID"), "自定义词不得抢先: {masked}");
+        assert_eq!(restore_with(&parts, &masked), text);
+    }
+
+    /// 多候选性能回归：200 个 token 不得退化成平方级（阈值宽松，只挡量级问题）。
+    #[test]
+    fn many_telegram_tokens_do_not_degrade() {
+        let parts = test_ctx(&[]);
+        let tg = format!("123456789:AA{}", "x".repeat(33));
+        let mut text = String::new();
+        for i in 0..200 {
+            text.push_str(&format!("行{i} {tg} 尾部\n"));
+        }
+        let t0 = std::time::Instant::now();
+        let masked = mask_with(&parts, &text);
+        let dt = t0.elapsed();
+        assert!(masked.matches("{{TGBOTTOKEN_").count() >= 200);
+        assert!(dt.as_secs_f64() < 2.0, "200 个候选耗时异常: {dt:?}");
+    }
+
+    /// 嵌套场景：CONNSTR 密码里还有 password=...（SECRET 也会命中）。
+    /// 必须选**最外层** CONNSTR 整段遮盖，否则 lead;password= 与 ;tail 会残留。
+    #[test]
+    fn telegram_token_nested_credential_picks_outermost() {
+        let mut parts = test_ctx(&[]);
+        parts
+            .0
+            .mask
+            .rule_actions
+            .insert("CONNSTR".into(), "block".into());
+        let tg = format!("123456789:AA{}", "x".repeat(33));
+        let text = format!("postgres://u:lead;password=pfx+{tg}+sfx;tail@db.example/app");
+        let (out, outcome) = mask_with_outcome(&parts, &text);
+        assert!(!out.contains("lead;"), "外层前缀残留: {out}");
+        assert!(!out.contains("+sfx;tail"), "外层后缀残留: {out}");
+        assert!(!out.contains("123456789:AA"), "token 残留: {out}");
+        assert!(
+            outcome.blocked_labels.contains("CONNSTR"),
+            "必须按最外层 CONNSTR 触发 block: {:?}",
+            outcome.blocked_labels
+        );
+        assert_eq!(restore_with(&parts, &out), text, "必须能完整还原");
+    }
+
+    /// 超过固定回看窗口的中间区间：外层 CONNSTR 与 token 之间隔着 17 个 SECRET。
+    /// 前缀最大终点索引必须仍然找到最外层容器。
+    #[test]
+    fn telegram_token_beyond_backscan_window_still_covered() {
+        let mut parts = test_ctx(&[]);
+        parts
+            .0
+            .mask
+            .rule_actions
+            .insert("CONNSTR".into(), "block".into());
+        let tg = format!("123456789:AA{}", "x".repeat(33));
+        let text = format!(
+            "postgres://u:lead;{}pfx+{tg}+sfx@db.example/app",
+            "password=abcd12;".repeat(17)
+        );
+        let (out, outcome) = mask_with_outcome(&parts, &text);
+        assert!(!out.contains("lead;"), "外层前缀残留: {out}");
+        assert!(!out.contains("+sfx"), "密码后缀残留: {out}");
+        assert!(!out.contains("123456789:AA"), "token 残留: {out}");
+        assert!(
+            outcome.blocked_labels.contains("CONNSTR"),
+            "17 个中间区间之后仍须命中 CONNSTR: {:?}",
+            outcome.blocked_labels
+        );
+        assert_eq!(restore_with(&parts, &out), text);
+    }
+
+    /// 同起点场景：CONNSTR 的密码组恰好等于 token，SECRET 的值组更长
+    /// （含 host/path）——必须选 SECRET，整段遮盖并触发其 block。
+    #[test]
+    fn telegram_token_same_start_prefers_longer_credential() {
+        let mut parts = test_ctx(&[]);
+        parts
+            .0
+            .mask
+            .rule_actions
+            .insert("SECRET".into(), "block".into());
+        let tg = format!("123456789:AA{}", "x".repeat(33));
+        let text = format!("postgres://password:{tg}@db.example/app");
+        let (out, outcome) = mask_with_outcome(&parts, &text);
+        assert!(
+            !out.contains("@db.example/app"),
+            "更长容器必须整段遮盖: {out}"
+        );
+        assert!(!out.contains("123456789:AA"), "token 残留: {out}");
+        assert!(
+            outcome.blocked_labels.contains("SECRET"),
+            "SECRET 的 block 必须触发: {:?}",
+            outcome.blocked_labels
+        );
+        assert_eq!(restore_with(&parts, &out), text, "必须能完整还原");
+    }
+
+    /// block 三态：TG 仍脱敏，但记录 blocked。
+    #[test]
+    fn telegram_block_records_label() {
+        let mut parts = test_ctx(&[]);
+        parts
+            .0
+            .mask
+            .rule_actions
+            .insert("TG_BOT_TOKEN".into(), "block".into());
+        let secret = format!("AA{}", "x".repeat(33));
+        let token = format!("123456789:{secret}");
+        let (out, outcome) = mask_with_outcome(&parts, &token);
+        assert!(out.contains("{{TGBOTTOKEN_"), "block 仍应脱敏: {out}");
+        assert!(outcome.blocked_labels.contains("TG_BOT_TOKEN"));
+        assert_eq!(outcome.warned, 0);
     }
 
     #[test]

@@ -1059,8 +1059,9 @@ async fn persisted_events_have_real_ids_and_masked_dialog() {
     let es = h.state.event_store.as_ref().expect("自带事件库");
     es.sync(); // 屏障：确保已入队 == 已落盘
 
-    let (events, total) = es.fetch_events_page(10, 0, Some("MASK"), None);
-    assert!(total >= 1, "MASK 事件必须落库");
+    let (events, total, _) = es.fetch_events_page(10, 0, Some("MASK"), None);
+    assert!(total.is_none(), "有筛选时不再做精确 COUNT");
+    assert!(!events.is_empty(), "MASK 事件必须落库");
     let ev = &events[0];
     assert!(ev.id > 0, "落库事件 id 不得为 0（否则详情页点不开）");
     assert!(
@@ -1079,13 +1080,14 @@ async fn persisted_events_have_real_ids_and_masked_dialog() {
         "发给上游的文本里不得出现原文"
     );
     // 全文搜索（路径 / 原文两个维度）
-    let (_, n) = es.fetch_events_page(10, 0, None, Some("13800138000"));
-    assert!(n >= 1, "搜索应能命中原文");
-    let (_, n2) = es.fetch_events_page(10, 0, None, Some("chat/completions"));
-    assert!(n2 >= 1, "搜索应能命中路径");
+    let (hit, n, _) = es.fetch_events_page(10, 0, None, Some("13800138000"));
+    assert!(n.is_none(), "有筛选时 total 为 None");
+    assert!(!hit.is_empty(), "搜索应能命中原文");
+    let (hit2, _, _) = es.fetch_events_page(10, 0, None, Some("chat/completions"));
+    assert!(!hit2.is_empty(), "搜索应能命中路径");
     // 类型过滤
-    let (_, n3) = es.fetch_events_page(10, 0, Some("RESTORE"), None);
-    assert_eq!(n3, 0, "本次请求没有 RESTORE 事件");
+    let (hit3, _, _) = es.fetch_events_page(10, 0, Some("RESTORE"), None);
+    assert!(hit3.is_empty(), "本次请求没有 RESTORE 事件");
 }
 
 /// 完整报文改为**按需下载**：详情只回可用性标志，正文走 `/logs/trace/download`。
@@ -1110,7 +1112,7 @@ async fn full_trace_is_downloadable_not_inlined() {
 
     let es = h.state.event_store.as_ref().expect("自带事件库");
     es.sync();
-    let (events, _) = es.fetch_events_page(10, 0, Some("MASK"), None);
+    let (events, _, _) = es.fetch_events_page(10, 0, Some("MASK"), None);
     let ev = events.first().expect("MASK 事件必须落库");
 
     let (code, v) = h
@@ -1173,7 +1175,7 @@ async fn trace_export_is_complete_and_pretty_for_large_body() {
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     let es = h.state.event_store.as_ref().expect("自带事件库");
     es.sync();
-    let (events, _) = es.fetch_events_page(10, 0, Some("MASK"), None);
+    let (events, _, _) = es.fetch_events_page(10, 0, Some("MASK"), None);
     let ev = events.first().expect("MASK 事件必须落库");
 
     let (code, raw) = h
@@ -1240,10 +1242,9 @@ async fn export_respects_event_type_filter() {
     assert_eq!(events.len(), 1, "筛选 MASK 后不得导出 PASS：{v}");
     assert_eq!(events[0]["type"], serde_json::json!("MASK"));
     assert_eq!(v["truncated"], serde_json::json!(false));
-    assert!(
-        v["total"].as_u64().unwrap_or(0) >= 1,
-        "导出必须回命中总数：{v}"
-    );
+    // 有筛选时不再做精确 COUNT（与列表页同一策略），total 为 null；
+    // 「是否还有更多」由 truncated 表达（取满上限即视为可能截断）。
+    assert!(v["total"].is_null(), "有筛选时导出不应再做精确 COUNT：{v}");
 }
 
 /// 列表接口只回摘要：**不得**带请求体 / 命中明细 / 请求头 / 报文。
@@ -1321,7 +1322,7 @@ async fn full_trace_is_disabled_when_credential_plaintext_off() {
 
     let es = h.state.event_store.as_ref().expect("自带事件库");
     es.sync();
-    let (events, _) = es.fetch_events_page(10, 0, Some("MASK"), None);
+    let (events, _, _) = es.fetch_events_page(10, 0, Some("MASK"), None);
     let ev = events.first().expect("MASK 事件必须落库");
     let (code, v) = h
         .json(
@@ -1454,4 +1455,94 @@ async fn custom_word_groups_persist_independently() {
     // 声明表不改变脱敏语义：引擎只认 custom_words（该不变式由引擎自身测试保证），
     // 这里只验证空组不会让任何东西“多出词来”。
     assert!(center2.get().mask.custom_words.is_empty());
+}
+
+/// 回归：控制台「启用」勾选框对 re: 正则词与空 label 词必须真的生效。
+///
+/// 走真实 HTTP：patch 开关表 → /console/api/mask/test 看 masked。
+/// 修复前 re: 词与空 label 词取消勾选后仍然被替换。
+#[tokio::test]
+async fn mask_test_respects_custom_word_switch() {
+    let h = Harness::new();
+    // 一次性写全词表（patch 是整值替换，和前端行为一致）
+    let words = serde_json::json!({
+        "segs": ["mask", "custom_words"],
+        "value": { "复现敏感词": "RX", "re:ZX\\d{3}": "RX", "空标签词": "" }
+    })
+    .to_string();
+    let (s, _) = h
+        .json("POST", "/console/api/config/patch", Some(&words))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+
+    let body = serde_json::json!({ "text": "复现敏感词 与 ZX123 与 空标签词" }).to_string();
+    let (_, v) = h.json("POST", "/console/api/mask/test", Some(&body)).await;
+    let m0 = v["masked"].as_str().unwrap_or_default().to_string();
+    assert!(
+        !m0.contains("复现敏感词") && !m0.contains("ZX123") && !m0.contains("空标签词"),
+        "启用时三个词都应替换: {m0}"
+    );
+
+    // 取消勾选：re: 词写原始词，空 label 词写 TERM 键（前端同款）
+    let off = serde_json::json!({
+        "segs": ["mask", "sensitive_word_disabled"],
+        "value": { "RX": ["re:ZX\\d{3}"], "TERM": ["空标签词"] }
+    })
+    .to_string();
+    let (s2, _) = h
+        .json("POST", "/console/api/config/patch", Some(&off))
+        .await;
+    assert_eq!(s2, StatusCode::OK);
+
+    let (_, v2) = h.json("POST", "/console/api/mask/test", Some(&body)).await;
+    let m1 = v2["masked"].as_str().unwrap_or_default().to_string();
+    assert!(m1.contains("ZX123"), "禁用的 re: 词不应替换: {m1}");
+    assert!(
+        m1.contains("空标签词"),
+        "空 label 词（TERM 键）不应替换: {m1}"
+    );
+    assert!(!m1.contains("复现敏感词"), "未禁用的普通词应照常替换: {m1}");
+}
+
+/// 回归：日志列表在「有筛选」时不再做精确 COUNT，响应必须如实标注 total_exact / has_more。
+#[tokio::test]
+async fn logs_list_reports_total_exact_and_has_more() {
+    let h = Harness::new();
+
+    // 无筛选：精确 total
+    let (s, v) = h
+        .json("GET", "/console/api/logs?limit=10&offset=0", None)
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["total_exact"], true, "无筛选必须给精确总数: {v}");
+    assert_eq!(v["has_more"], false);
+
+    // 有筛选：total 为 null、total_exact=false（避免与取页 LIKE 双扫）
+    let (s2, v2) = h
+        .json("GET", "/console/api/logs?limit=10&offset=0&q=zzz", None)
+        .await;
+    assert_eq!(s2, StatusCode::OK);
+    assert!(v2["total"].is_null(), "有筛选时 total 应为 null: {v2}");
+    assert_eq!(v2["total_exact"], false);
+    assert_eq!(v2["has_more"], false);
+}
+
+/// 回归：日志列表带 generation 校验；旧代游标必须回 mismatch，而不是悄悄跳行。
+#[tokio::test]
+async fn logs_cursor_generation_mismatch() {
+    let h = Harness::new();
+    let (s, v) = h
+        .json("GET", "/console/api/logs?limit=10&offset=0", None)
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["generation"].as_u64(), Some(0));
+    assert_eq!(v["generation_mismatch"], false);
+    assert!(v["pending"].is_array(), "pending 必须独立返回: {v}");
+
+    let (s2, v2) = h
+        .json("GET", "/console/api/logs?limit=10&gen=99", None)
+        .await;
+    assert_eq!(s2, StatusCode::OK);
+    assert_eq!(v2["generation_mismatch"], true);
+    assert_eq!(v2["events"].as_array().map(|a| a.len()), Some(0));
 }

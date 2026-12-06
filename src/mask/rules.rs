@@ -1,4 +1,4 @@
-//! 内置 21 类规则定义：regex + value_group + 校验器链（D7 环视下沉）。
+//! 内置 24 类规则定义：regex + value_group + 校验器链（D7 环视下沉）。
 //!
 //! 对齐 Python transparent.py RULES 表（32 条 pattern / 21 label）。
 //! **D7 决策（PLAN §4.4）**：Python 环视一律下沉为 `Check` 校验器，匹配区间与
@@ -813,6 +813,24 @@ pub static RULES: Lazy<Vec<Rule>> = Lazy::new(|| {
             markers = ["://"],
             ci = false
         ),
+        // Telegram Bot Token：<bot_id>:<35 位 secret>。
+        //
+        // 放在 SECRET / CONNSTR **之后**：这两条是「更大范围」的凭据规则，必须整段
+        // 遮盖（否则密码前后缀会残留、外层 block 也不触发）。step 0 会把被它们严格
+        // 包含的 token 让出来，剩下的（裸 token）在第 0 步就已处理。
+        //
+        // 保留在 RULES 里是为了规则页 / rule_by_label / mask_hits 的一致性；
+        // 边界检查用完整匹配（含可选 bot 前缀），替换用 group 1（URL 里保留 "bot"）。
+        rule!(
+            "TG_BOT_TOKEN",
+            r"(?i:bot)?([0-9]{5,16}:[A-Za-z0-9_-]{35})",
+            1,
+            [apikey_l, apikey_r],
+            exempt = false,
+            avoid = false,
+            markers = [":"],
+            ci = false
+        ),
         // 手机号（单条交替分支，最左最长；Python 同款）：
         // ① 前缀（+86/0086/(86)）+ 裸 11 位  ② 裸 11 位  ③ 带分隔（- 或空格，单种）
         rule!(
@@ -1159,12 +1177,192 @@ pub fn rule_enabled(label: &str, builtin_rules: &std::collections::BTreeMap<Stri
 
 /// 语义校验分派（对齐 Python mask() 里按 label 的 if 链）。
 /// 返回 Ok(()) = 匹配成立；Err(false) = 被校验器否决。
+/// 语义校验的可选开关：与**请求的配置快照**一一对应。
+///
+/// 刻意不做全局原子量：MaskCtx 自带请求的 Config，响应侧也有 StreamMeta 快照，
+/// 全局量会让并行请求/测试互相串扰，还会在热更新时混用新旧策略。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CheckOptions {
+    /// 按 /24 假设跳过「网络号 / 广播地址」（末段 0/255）。
+    pub ipv4_skip_net_broadcast: bool,
+}
+
+/// Telegram Bot Token 的完整区间（group 1，不含可选的 `bot` 前缀）。
+///
+/// 与 RULES 里的 `TG_BOT_TOKEN` 条目**共用同一正则与边界检查**：
+/// 引擎在「前缀遍 / 自定义词 / 内置规则」之前先用它整段处理。
+pub fn tg_token_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for rule in RULES.iter().filter(|r| r.label == "TG_BOT_TOKEN") {
+        if !rule.may_hit(text) {
+            continue;
+        }
+        for caps in rule.rx.captures_iter(text) {
+            let Some(m0) = caps.get(0) else { continue };
+            if !rule.checks.iter().all(|c| c(text, m0, &caps)) {
+                continue;
+            }
+            let m = caps.get(rule.value_group).unwrap_or(m0);
+            out.push((m.start(), m.end()));
+        }
+    }
+    out
+}
+
+/// 一处「更大范围」的凭据区间（CONNSTR 的密码组 / SECRET 的值组）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CredSpan {
+    pub start: usize,
+    pub end: usize,
+    pub label: &'static str,
+}
+
+/// 一次性收集全文里**已启用且自身校验通过**的 CONNSTR / SECRET 覆盖区间。
+///
+/// 为什么要一次性收集：第 0 步对每个 TG 候选都重扫全文会退化成 O(T×N)。
+/// 这里只跑两遍（每条规则一次），后面的包含判定走二分。
+pub fn credential_spans(
+    text: &str,
+    builtin_rules: &std::collections::BTreeMap<String, bool>,
+) -> Vec<CredSpan> {
+    let mut out = Vec::new();
+    for label in ["CONNSTR", "SECRET"] {
+        if !rule_enabled(label, builtin_rules) {
+            continue;
+        }
+        for rule in RULES.iter().filter(|r| r.label == label) {
+            if !rule.may_hit(text) {
+                continue;
+            }
+            for caps in rule.rx.captures_iter(text) {
+                let Some(m0) = caps.get(0) else { continue };
+                if !rule.checks.iter().all(|c| c(text, m0, &caps)) {
+                    continue;
+                }
+                let m = caps.get(rule.value_group).unwrap_or(m0);
+                if !semantic_check_with(
+                    rule.label,
+                    m.as_str(),
+                    text,
+                    m0,
+                    &caps,
+                    CheckOptions::default(),
+                ) {
+                    continue;
+                }
+                out.push(CredSpan {
+                    start: m.start(),
+                    end: m.end(),
+                    label: rule.label,
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
+    out
+}
+
+/// 凭据区间索引：按起点排序 + **前缀最大终点**，O(log S) 精确查「最外层包含者」。
+///
+/// 为什么不能只回看固定窗口：长连接串密码里可以塞任意多个互不相交的
+/// `password=…` 片段，回看 16 个就会漏掉真正的外层 CONNSTR —— 安全覆盖
+/// 不能依赖「实践中很少」。
+pub struct CredIndex {
+    pub spans: Vec<CredSpan>,
+    /// `max_end[i] = max(spans[0..=i].end)`
+    max_end: Vec<usize>,
+}
+
+impl CredIndex {
+    pub fn new(mut spans: Vec<CredSpan>) -> Self {
+        // 同起点时**长的在前**：否则与 token 完全相等的短区间会先命中，
+        // 让后面的更大容器（如 SECRET 的值包含整个 host/path）永远选不到。
+        spans.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
+        let mut max_end = Vec::with_capacity(spans.len());
+        let mut cur = 0usize;
+        for c in &spans {
+            cur = cur.max(c.end);
+            max_end.push(cur);
+        }
+        Self { spans, max_end }
+    }
+
+    /// 返回**最外层**包含 `[start, end)` 的凭据下标（完全相等不算包含）。
+    ///
+    /// 正确性：`max_end` 单调不减，第一个满足 `max_end[j] >= end` 的位置 j
+    /// 必然是由 `spans[j]` 自己把前缀最大值推上去的（否则更早就满足了），
+    /// 所以 j 就是起点最小的那个包含者；再要求 j 落在「起点 ≤ start」的前缀内
+    /// （j < by_start）即可排除「起点更晚的区间只是终点够大」的错觉。
+    pub fn find(&self, start: usize, end: usize) -> Option<usize> {
+        if self.spans.is_empty() {
+            return None;
+        }
+        let by_start = self.spans.partition_point(|c| c.start <= start);
+        if by_start == 0 {
+            return None;
+        }
+        let j = self.max_end.partition_point(|&m| m < end);
+        if j >= by_start {
+            return None;
+        }
+        let c = &self.spans[j];
+        if c.start == start && c.end == end {
+            return None; // 就是 token 本身，不算外层
+        }
+        Some(j)
+    }
+}
+
+/// 收集 + 建索引（生产路径用；规则只跑一遍）。
+pub fn credential_index(
+    text: &str,
+    builtin_rules: &std::collections::BTreeMap<String, bool>,
+) -> CredIndex {
+    CredIndex::new(credential_spans(text, builtin_rules))
+}
+
+/// 在已排序的凭据区间里找**包含** [start, end) 的那一个（相等不算包含）。
+pub fn find_enclosing_credential(spans: &[CredSpan], start: usize, end: usize) -> Option<usize> {
+    CredIndex::new(spans.to_vec()).find(start, end)
+}
+
+/// 该区间是否被某条「更大范围」的凭据规则**严格包含**（CONNSTR / SECRET）。
+///
+/// 为什么需要：Telegram 第 0 步先跑，若它先把 token 换成占位符，外层规则
+/// （连接串密码 / 键值对凭据）的匹配就会与占位符重叠、被防污染检查跳过 ——
+/// 结果是密码的前后缀残留上行，外层规则的 block 也不会触发。这类 token
+/// 必须让给外层规则整段遮盖。
+///
+/// 只在外层规则**已启用且自身校验通过**时让路；外层关闭时 TG 照常处理。
+pub fn strictly_contained_by_credential(
+    text: &str,
+    start: usize,
+    end: usize,
+    builtin_rules: &std::collections::BTreeMap<String, bool>,
+) -> bool {
+    // 测试/调试用的便捷包装；生产路径用 credential_index 一次性收集、避免 O(T×N)。
+    credential_index(text, builtin_rules)
+        .find(start, end)
+        .is_some()
+}
+
 pub fn semantic_check(
     label: &str,
     orig: &str,
     text: &str,
     m: Match<'_>,
     caps: &Captures<'_>,
+) -> bool {
+    semantic_check_with(label, orig, text, m, caps, CheckOptions::default())
+}
+
+pub fn semantic_check_with(
+    label: &str,
+    orig: &str,
+    text: &str,
+    m: Match<'_>,
+    caps: &Captures<'_>,
+    opts: CheckOptions,
 ) -> bool {
     match label {
         "CARD" => validators::card_ok(orig),
@@ -1174,7 +1372,24 @@ pub fn semantic_check(
         "EMAIL" => validators::email_ok(orig),
         "IBAN" => validators::iban_ok(orig),
         "JWT" => validators::jwt_ok(orig),
-        "IP_PUBLIC" => validators::ip_public_ok(orig),
+        "IP_PUBLIC" => {
+            validators::ip_public_ok(orig)
+                && validators::ipv4_net_broadcast_ok(
+                    orig,
+                    &text[m.end()..],
+                    opts.ipv4_skip_net_broadcast,
+                )
+        }
+        // 私网两条规则此前**没有任何语义校验**：192.168.1.999、10.1.2.999 也会被
+        // 当成 IP 脱敏。这里先补四段/0-255 基础校验，再叠加 /24 过滤。
+        "IP_PRIVATE" | "IP_INTERNAL" => {
+            validators::ipv4_parts_ok(orig)
+                && validators::ipv4_net_broadcast_ok(
+                    orig,
+                    &text[m.end()..],
+                    opts.ipv4_skip_net_broadcast,
+                )
+        }
         "IPV6_PRIVATE" => validators::ipv6_private_ok(orig),
         "IPV6_PUBLIC" => validators::ipv6_public_ok(orig),
         "SSH_PUBKEY" => {
@@ -1210,6 +1425,11 @@ mod tests {
     /// 生产引擎里先执行的规则已把它换成占位符、后续条因「占位符防污染」
     /// 跳过；测试辅助函数必须同样模拟这点，否则会把执行期互斥误报成两次命中。
     fn mask_hits(label: &str, text: &str) -> Vec<String> {
+        mask_hits_with(label, text, CheckOptions::default())
+    }
+
+    /// 同 `mask_hits`，但可指定语义校验选项（如 IPv4 的 /24 过滤）。
+    fn mask_hits_with(label: &str, text: &str, opts: CheckOptions) -> Vec<String> {
         let mut taken: Vec<(usize, usize)> = Vec::new();
         let mut out = Vec::new();
         for r in rule_by_label(label) {
@@ -1225,7 +1445,7 @@ mod tests {
                     continue;
                 }
                 // 语义校验
-                if !semantic_check(r.label, orig, text, m0, &c) {
+                if !semantic_check_with(r.label, orig, text, m0, &c, opts) {
                     continue;
                 }
                 // 与已接受的命中区间重叠 → 先到者胜（等价占位符防污染）
@@ -1448,8 +1668,8 @@ mod tests {
 
     #[test]
     fn rules_compile() {
-        // 32 条对齐 Python 版 + 本版新增的 2 条（IPV6_PUBLIC / SSH_PUBKEY）
-        assert_eq!(RULES.len(), 34);
+        // 32 条对齐 Python 版 + 本版新增的 3 条（IPV6_PUBLIC / SSH_PUBKEY / TG_BOT_TOKEN）
+        assert_eq!(RULES.len(), 35);
         for r in RULES.iter() {
             assert!(!r.rx.as_str().is_empty());
         }
@@ -1929,5 +2149,128 @@ mod tests {
         let ipv6 = rule_by_label("IPV6_PRIVATE")[0];
         assert!(ipv6.markers_ci);
         assert!(ipv6.may_hit("Fe80::1")); // CI 比对
+    }
+
+    /// 回归：/24 过滤开关（默认关=保持既有覆盖；打开后末段 0/255 不命中，CIDR 例外）。
+    #[test]
+    fn ipv4_net_broadcast_switch() {
+        // 默认（过滤关）：末段 0/255 仍然命中
+        assert_eq!(mask_hits("IP_PUBLIC", "123.57.89.0"), vec!["123.57.89.0"]);
+        assert_eq!(mask_hits("IP_PRIVATE", "192.168.1.0"), vec!["192.168.1.0"]);
+        // 打开过滤：末段 0/255 不再命中
+        let on = CheckOptions {
+            ipv4_skip_net_broadcast: true,
+        };
+        assert!(mask_hits_with("IP_PUBLIC", "123.57.89.0", on).is_empty());
+        assert!(mask_hits_with("IP_PRIVATE", "192.168.1.255", on).is_empty());
+        assert!(mask_hits_with("IP_INTERNAL", "10.0.0.0", on).is_empty());
+        // 中间段不受影响
+        assert_eq!(
+            mask_hits_with("IP_PUBLIC", "123.57.0.10", on),
+            vec!["123.57.0.10"]
+        );
+        assert_eq!(
+            mask_hits_with("IP_PRIVATE", "192.168.1.1", on),
+            vec!["192.168.1.1"]
+        );
+        // CIDR 例外：仍然命中（网段信息也要脱敏）
+        assert_eq!(
+            mask_hits_with("IP_INTERNAL", "10.0.0.0/8", on),
+            vec!["10.0.0.0"]
+        );
+    }
+
+    /// 索引：同起点的两个区间，查询必须选**更长**的那个（最外层）。
+    #[test]
+    fn credential_index_prefers_longest_same_start() {
+        let idx = CredIndex::new(vec![
+            CredSpan {
+                start: 10,
+                end: 20,
+                label: "CONNSTR",
+            },
+            CredSpan {
+                start: 10,
+                end: 30,
+                label: "SECRET",
+            },
+        ]);
+        let i = idx.find(10, 20).expect("同起点必须能选到更大的容器");
+        assert_eq!(idx.spans[i].end, 30, "应选最外层");
+
+        // 完全相等且没有更大容器 → 不算包含
+        let only = CredIndex::new(vec![CredSpan {
+            start: 10,
+            end: 20,
+            label: "SECRET",
+        }]);
+        assert!(only.find(10, 20).is_none());
+    }
+
+    /// Telegram Bot Token：格式命中矩阵 + 位数/负样本边界。
+    #[test]
+    fn telegram_bot_token_hits_and_near_misses() {
+        // secret 固定 35 位，避免样例长度写错
+        let secret = format!("AA{}", "x".repeat(33));
+        let token = |digits: &str| format!("{digits}:{secret}");
+
+        // 命中：5/6/9/12/13/16 位 bot_id
+        for digits in [
+            "12345",
+            "123456",
+            "123456789",
+            "123456789012",
+            "1234567890123",
+            "1234567890123456",
+        ] {
+            let t = token(digits);
+            assert_eq!(
+                mask_hits("TG_BOT_TOKEN", &format!("前缀 {t} 后缀")),
+                vec![t.clone()],
+                "bot_id={digits} 应命中"
+            );
+        }
+        // URL 形式与 KEY=value 形式
+        let t = token("123456789");
+        assert_eq!(
+            mask_hits(
+                "TG_BOT_TOKEN",
+                &format!("https://api.telegram.org/bot{t}/getMe")
+            ),
+            vec![t.clone()]
+        );
+        assert_eq!(
+            mask_hits("TG_BOT_TOKEN", &format!("TELEGRAM_TOKEN={t}")),
+            vec![t.clone()]
+        );
+
+        // 不命中：4 / 17 位 bot_id、34 位 secret、非法字符、字母紧邻
+        assert!(mask_hits("TG_BOT_TOKEN", &format!("1234:{secret}")).is_empty());
+        assert!(mask_hits("TG_BOT_TOKEN", &format!("12345678901234567:{secret}")).is_empty());
+        assert!(mask_hits("TG_BOT_TOKEN", &format!("123456789:{}", &secret[..34])).is_empty());
+        assert!(mask_hits("TG_BOT_TOKEN", "123456789:AA!!").is_empty());
+        assert!(mask_hits("TG_BOT_TOKEN", &format!("x{t}")).is_empty());
+
+        // 40 位小写 sha1：右边界拒绝（最常见的 id:<hash> 误报形态）
+        assert!(mask_hits("TG_BOT_TOKEN", &format!("123456789:{}", "a".repeat(40))).is_empty());
+
+        // 无数字 / 无小写的 secret 仍必须命中（证明没有自造「三类齐全」校验）
+        let no_digit = format!("AA{}", "x".repeat(33));
+        let no_lower = format!("AA{}", "X".repeat(33));
+        assert_eq!(
+            mask_hits("TG_BOT_TOKEN", &format!("123456789:{no_digit}")).len(),
+            1
+        );
+        assert_eq!(
+            mask_hits("TG_BOT_TOKEN", &format!("123456789:{no_lower}")).len(),
+            1
+        );
+    }
+
+    /// 回归：私网规则补了四段/0-255 基础校验后，非法八位段不再命中。
+    #[test]
+    fn ipv4_private_rejects_invalid_octets() {
+        assert!(mask_hits("IP_INTERNAL", "10.1.2.999").is_empty());
+        assert!(mask_hits("IP_PRIVATE", "192.168.1.999").is_empty());
     }
 }

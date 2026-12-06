@@ -204,6 +204,9 @@ pub struct Event {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct EventSummary {
     pub id: u64,
+    /// 表自增行号（分页游标用）。`id` 是 payload 里的全局事件 id，二者可能不相等
+    /// （入队丢弃会让它们漂移），所以游标必须用 rowid 而不是 id。
+    pub rowid: u64,
     pub ts: f64,
     #[serde(rename = "type")]
     pub event_type: String,
@@ -250,6 +253,8 @@ impl EventSummary {
     pub fn from_event(e: &Event) -> Self {
         Self {
             id: e.id,
+            // 内存 ring 里的事件还没落库，没有 rowid；分页只对 DB 行生效。
+            rowid: 0,
             ts: e.ts,
             event_type: e.event_type.as_str().to_string(),
             method: e.method.clone(),

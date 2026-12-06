@@ -717,6 +717,9 @@ pub fn stream_response(
                 store,
                 &meta.builtin_rules,
                 meta.keep_plaintext,
+                crate::mask::rules::CheckOptions {
+                    ipv4_skip_net_broadcast: meta.ipv4_skip_net_broadcast,
+                },
             );
             emit_scanwarn(&bus, &sid, &meta, findings);
         }
@@ -759,6 +762,8 @@ pub struct StreamMeta {
     pub response_scan: bool,
     /// 内置规则开关快照（响应扫描用，避免热路径读配置锁）。
     pub builtin_rules: std::collections::BTreeMap<String, bool>,
+    /// 按 /24 假设跳过 IPv4 网络号/广播地址（配置快照，响应扫描与请求侧同口径）。
+    pub ipv4_skip_net_broadcast: bool,
     /// 审计配置快照（门控 + 信号过滤 + 严重度门槛）。
     pub audit_enabled: bool,
     pub audit_passive: bool,
@@ -965,8 +970,16 @@ pub fn process_and_emit(
     // 响应侧 PII 扫描 + 审计
     let text = String::from_utf8_lossy(&outcome.body).to_string();
     if meta.response_scan {
-        let findings =
-            scan_response_pii(&text, sid, store, &meta.builtin_rules, meta.keep_plaintext);
+        let findings = scan_response_pii(
+            &text,
+            sid,
+            store,
+            &meta.builtin_rules,
+            meta.keep_plaintext,
+            crate::mask::rules::CheckOptions {
+                ipv4_skip_net_broadcast: meta.ipv4_skip_net_broadcast,
+            },
+        );
         emit_scanwarn(bus, sid, meta, findings);
     }
     crate::audit::on_response(bus, sid, store, &text, meta);
@@ -992,6 +1005,7 @@ pub fn scan_response_pii(
     store: &SessionStore,
     builtin_rules: &std::collections::BTreeMap<String, bool>,
     keep_plaintext: bool,
+    check_opts: crate::mask::rules::CheckOptions,
 ) -> Vec<EventItem> {
     use crate::mask::rules::{self, RULES};
     let s = store.get(sid);
@@ -1026,7 +1040,7 @@ pub fn scan_response_pii(
             if !rule.checks.iter().all(|c| c(scan_text, m0, &caps)) {
                 continue;
             }
-            if !rules::semantic_check(rule.label, orig, scan_text, m0, &caps) {
+            if !rules::semantic_check_with(rule.label, orig, scan_text, m0, &caps, check_opts) {
                 if rule.exempt_on_reject && exempt_conn.len() < 512 {
                     exempt_conn.push(rules::connstr_exempt_text(scan_text, m0));
                 }
@@ -1275,6 +1289,7 @@ mod tests {
             &parts.1,
             &parts.0.mask.builtin_rules,
             true, // 测试里固定保留明文
+            Default::default(),
         );
         assert!(found
             .iter()
@@ -1286,7 +1301,14 @@ mod tests {
         let parts = setup();
         // 525000 字节 > 512KiB，且 524288 % 3 = 2 → 旧实现切片落在汉字中间。
         let text = "密".repeat(175_000);
-        let found = scan_response_pii(&text, "r", &parts.1, &parts.0.mask.builtin_rules, true);
+        let found = scan_response_pii(
+            &text,
+            "r",
+            &parts.1,
+            &parts.0.mask.builtin_rules,
+            true,
+            Default::default(),
+        );
         assert!(found.is_empty());
     }
 
@@ -1308,6 +1330,7 @@ mod tests {
             &parts.1,
             &parts.0.mask.builtin_rules,
             true, // 测试里固定保留明文
+            Default::default(),
         );
         assert!(found.is_empty(), "本会话已知值不得误报：{found:?}");
     }

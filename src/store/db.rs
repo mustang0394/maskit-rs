@@ -16,6 +16,27 @@ use std::sync::{Arc, Mutex};
 use crate::store::events::{AuditEvent, Event, EventSummary};
 use crate::store::trace::{TraceBlob, TraceView};
 
+/// 「事件 id」表达式：payload 里的全局事件 id 优先，缺失/坏 JSON 时回落表自增 rowid。
+///
+/// 详情查询与表达式索引**必须逐字使用同一个常量**，否则 SQLite 不会用索引
+/// （表达式索引要求查询表达式与索引表达式完全一致）。
+///
+/// 为什么坏 JSON 返回 NULL 而不是回落 id：坏 payload 若也参与等值匹配，就会让
+/// 详情命中一条无法反序列化的行；NULL 在等值查询里永不命中，等价于「坏行静默跳过」，
+/// 与改造前的语义一致，同时避免 json_extract 在坏行上抛 malformed JSON。
+const EVENT_ID_EXPR: &str = "CASE WHEN json_valid(payload) \
+     THEN CAST(COALESCE(json_extract(payload,'$.id'), id) AS INTEGER) \
+     ELSE NULL END";
+
+/// events 表的条数上限：与「按天保留」双管齐下。
+///
+/// 只按天保留时，7 天窗口内的条数没有上限（实测 10 万条 ≈ 1.69 GB）；
+/// 这里再加一道硬上限，避免突发流量把磁盘打满。
+const EVENTS_MAX_ROWS: usize = 200_000;
+
+/// 保留期清理每批最多删多少行（每批一个独立事务，避免长时间占写锁）。
+const PRUNE_SHARD: usize = 2_000;
+
 /// 事件队列上限（对齐 `EVENT_QUEUE_MAX` = 5000）。
 pub const EVENT_QUEUE_MAX: usize = 5000;
 /// 批量写阈值。
@@ -48,7 +69,10 @@ pub struct WriterStats {
 enum StoreMsg {
     Event(Box<Event>),
     Audit(Box<AuditEvent>),
-    Prune(i64),
+    Prune {
+        days: i64,
+        max_rows: usize,
+    },
     /// 占位符映射批量落盘（token, orig, label, ttl_secs）
     Mappings(Vec<(String, String, String, u64)>),
     /// 完整报文（诊断环）单组落盘
@@ -155,9 +179,17 @@ impl EventStore {
         }
     }
 
-    /// 触发保留期清理。
+    /// 触发保留期清理（按天 + 按条数双限）。
     pub fn prune(&self, retention_days: i64) {
-        let _ = self.tx.try_send(StoreMsg::Prune(retention_days));
+        self.prune_with_cap(retention_days, EVENTS_MAX_ROWS);
+    }
+
+    /// 同上，但可指定条数上限（测试用）。
+    pub fn prune_with_cap(&self, retention_days: i64, max_rows: usize) {
+        let _ = self.tx.try_send(StoreMsg::Prune {
+            days: retention_days,
+            max_rows,
+        });
     }
 
     /// 读事件（新→旧，供 API）。
@@ -193,9 +225,9 @@ impl EventStore {
         offset: usize,
         event_type: Option<&str>,
         q: Option<&str>,
-    ) -> (Vec<Event>, usize) {
+    ) -> (Vec<Event>, Option<usize>, bool) {
         let Ok(conn) = open_read(&self.path) else {
-            return (vec![], 0);
+            return (vec![], Some(0), false);
         };
         let mut wheres: Vec<&str> = Vec::new();
         let mut binds: Vec<rusqlite::types::Value> = Vec::new();
@@ -212,36 +244,96 @@ impl EventStore {
         } else {
             format!(" WHERE {}", wheres.join(" AND "))
         };
-        let total: usize = conn
-            .query_row(
-                &format!("SELECT COUNT(*) FROM events{where_sql}"),
-                rusqlite::params_from_iter(binds.iter()),
-                |r| r.get::<_, i64>(0),
+        // 有筛选时不做精确 COUNT（与列表页同一策略：payload LIKE 已经要全表扫，
+        // 再 COUNT 一遍等于双倍）。导出端按「取满上限即视为可能截断」处理。
+        let total: Option<usize> = if wheres.is_empty() {
+            Some(
+                conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get::<_, i64>(0))
+                    .unwrap_or(0)
+                    .max(0) as usize,
             )
-            .unwrap_or(0)
-            .max(0) as usize;
-        let events = (|| -> Option<Vec<Event>> {
+        } else {
+            None
+        };
+        let events = (|| -> Option<(Vec<Event>, bool)> {
             let mut stmt = conn
                 .prepare(&format!(
                     "SELECT payload FROM events{where_sql} ORDER BY id DESC LIMIT ? OFFSET ?"
                 ))
                 .ok()?;
             let mut page_binds = binds;
-            page_binds.push(rusqlite::types::Value::Integer(limit as i64));
+            // 多取一条作为「还有更多」的探针：不能按解码成功数反推，
+            // 否则前段有不可解码行时会把不完整导出标成完整。
+            page_binds.push(rusqlite::types::Value::Integer(
+                limit.saturating_add(1) as i64
+            ));
             page_binds.push(rusqlite::types::Value::Integer(offset as i64));
             let rows = stmt
                 .query_map(rusqlite::params_from_iter(page_binds.iter()), |r| {
                     r.get::<_, String>(0)
                 })
                 .ok()?;
-            Some(
-                rows.filter_map(|r| r.ok())
-                    .filter_map(|s| serde_json::from_str::<Event>(&s).ok())
-                    .collect(),
-            )
+            let mut out = Vec::with_capacity(limit.min(64));
+            let mut raw = 0usize;
+            for row in rows {
+                raw += 1;
+                if raw > limit {
+                    break;
+                }
+                if let Ok(s) = row {
+                    if let Ok(ev) = serde_json::from_str::<Event>(&s) {
+                        out.push(ev);
+                    }
+                }
+            }
+            Some((out, raw > limit))
         })()
-        .unwrap_or_default();
-        (events, total)
+        .unwrap_or((Vec::new(), false));
+        let (events, has_more) = events;
+        (events, total, has_more)
+    }
+
+    /// 列表摘要分页（公开入口）。
+    ///
+    /// 返回 (本页事件, 精确总数, 是否还有下一页, 本页最后一条 SQL 行的 rowid)。
+    /// 最后一个值即使本页全部解码失败也会给出 —— 否则「整页坏行」时
+    /// has_more=true 却没有游标，后面的正常日志永远翻不到。
+    pub fn fetch_event_summaries(
+        &self,
+        limit: usize,
+        offset: usize,
+        event_type: Option<&str>,
+        q: Option<&str>,
+        before_id: Option<u64>,
+    ) -> (Vec<EventSummary>, Option<usize>, bool, Option<u64>) {
+        let Ok(conn) = open_read(&self.path) else {
+            return (vec![], Some(0), false, None);
+        };
+        Self::summaries_on(&conn, limit, offset, event_type, q, before_id)
+    }
+
+    /// 同上，但在**同一连接、同一读事务**里同时读 generation。
+    ///
+    /// 为什么必须同快照：generation 与取页分两次读时，clear 若恰好插在中间，
+    /// 校验读到旧代通过、取页却已落到新代数据上，旧游标就会指错行。
+    pub fn fetch_event_summaries_with_generation(
+        &self,
+        limit: usize,
+        offset: usize,
+        event_type: Option<&str>,
+        q: Option<&str>,
+        before_id: Option<u64>,
+    ) -> (Vec<EventSummary>, Option<usize>, bool, Option<u64>, u64) {
+        let Ok(conn) = open_read(&self.path) else {
+            return (vec![], Some(0), false, None, 0);
+        };
+        // BEGIN DEFERRED：首次读时取快照，之后所有读都看同一版本。
+        let _ = conn.execute_batch("BEGIN DEFERRED");
+        let generation = read_generation(&conn);
+        let (events, total, has_more, last) =
+            Self::summaries_on(&conn, limit, offset, event_type, q, before_id);
+        let _ = conn.execute_batch("COMMIT");
+        (events, total, has_more, last, generation)
     }
 
     /// 列表摘要分页查询（L1）：**在 SQL 层投影**，不把整条 payload 读进内存。
@@ -255,16 +347,19 @@ impl EventStore {
     /// `WHERE json_valid(payload)`：一条损坏的 payload 会让 `json_extract` 报错、
     /// 整条查询失败（旧实现是逐行 `from_str().ok()` 静默跳过）。把它挡在 WHERE 里，
     /// 坏行既不计入 total 也不进结果，与原「静默跳过」语义一致且不会整页空白。
-    pub fn fetch_event_summaries(
-        &self,
+    /// 返回 (本页事件, 精确总数, 是否还有下一页)。
+    ///
+    /// `total` 为 `None` 表示「有筛选、未做精确统计」：`payload LIKE` 本身就要
+    /// 全表扫，再跑一次 `COUNT(*)` 等于把最贵的扫描做两遍（实测 10 万条时
+    /// 零命中搜索 6.3s，其中约一半是这次多余的 COUNT）。前端按「至少 N 条」展示。
+    fn summaries_on(
+        conn: &Connection,
         limit: usize,
         offset: usize,
         event_type: Option<&str>,
         q: Option<&str>,
-    ) -> (Vec<EventSummary>, usize) {
-        let Ok(conn) = open_read(&self.path) else {
-            return (vec![], 0);
-        };
+        before_id: Option<u64>,
+    ) -> (Vec<EventSummary>, Option<usize>, bool, Option<u64>) {
         let mut filter_where: Vec<&str> = Vec::new();
         let mut binds: Vec<rusqlite::types::Value> = Vec::new();
         if let Some(t) = event_type.filter(|t| !t.trim().is_empty()) {
@@ -275,24 +370,32 @@ impl EventStore {
             filter_where.push("payload LIKE ?");
             binds.push(rusqlite::types::Value::Text(format!("%{}%", q.trim())));
         }
-        let filter_sql = if filter_where.is_empty() {
-            String::new()
+        // 「内容筛选」决定要不要做精确 COUNT。游标（id < ?）不算内容筛选：
+        // 它是主键范围，COUNT 走索引仍然便宜，这样翻页时 total 不会忽有忽无。
+        let content_filtered = !filter_where.is_empty();
+        // keyset 游标：只取比游标更旧的行（rowid 严格递减），彻底避开 OFFSET 的
+        // O(offset) 扫描（实测 10 万条时 offset=50000 要 2.1s）。
+        if let Some(b) = before_id {
+            filter_where.push("id < ?");
+            binds.push(rusqlite::types::Value::Integer(b as i64));
+        }
+        // 只在**无内容筛选**时做精确 COUNT（COUNT(*) 走索引，实测含在 21ms 内）；
+        // 有内容筛选时直接放弃精确总数，避免与取页 LIKE 形成双倍全表扫。
+        //
+        // `json_valid` 只加在取页查询上、不进 COUNT：COUNT(*) 配上 json_valid
+        // 必须把每行 payload 完整读出并解析，几万条 × 数十 KB 会把「为了不卡」的
+        // 重构反过来卡死数据库。
+        // 注意：total 是**整个结果集**的条数，不能把游标条件算进去，
+        // 否则翻到第 2 页时 total 会缩水，前端页码直接错乱。
+        let total: Option<usize> = if content_filtered {
+            None
         } else {
-            format!(" WHERE {}", filter_where.join(" AND "))
-        };
-        // `json_valid` **只加在取页查询上**，不进 COUNT：
-        // COUNT(*) 配上 `json_valid(payload)` 必须把每一行的 payload 完整读出并解析，
-        // 而无筛选时的 COUNT(*) 本来可以只走最小索引。列表 5s 自动刷新一次，
-        // 几万条 × 数十 KB 的 payload 会让「为了不卡」的重构反过来卡住数据库。
-        // 代价：库里若真有坏行，total 会比可取出的行略大（旧实现同样如此）。
-        let total: usize = conn
-            .query_row(
-                &format!("SELECT COUNT(*) FROM events{filter_sql}"),
-                rusqlite::params_from_iter(binds.iter()),
-                |r| r.get::<_, i64>(0),
+            Some(
+                conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get::<_, i64>(0))
+                    .unwrap_or(0)
+                    .max(0) as usize,
             )
-            .unwrap_or(0)
-            .max(0) as usize;
+        };
         let where_sql = if filter_where.is_empty() {
             " WHERE json_valid(payload)".to_string()
         } else {
@@ -301,7 +404,7 @@ impl EventStore {
                 filter_where.join(" AND ")
             )
         };
-        let events = (|| -> Option<Vec<EventSummary>> {
+        let page = (|| -> Option<(Vec<EventSummary>, bool, Option<u64>)> {
             let mut stmt = conn
                 .prepare(&format!(
                     // 数值列一律 `CAST(... AS INTEGER/REAL)`：Python 版 RESTORE 的
@@ -312,15 +415,15 @@ impl EventStore {
                     // 整数 -> 原值，缺失 -> NULL -> COALESCE 兜底。
                     "SELECT \
                        CAST(COALESCE(json_extract(payload,'$.id'), id) AS INTEGER), ts, type, \
-                       COALESCE(json_extract(payload,'$.method'),''), \
-                       COALESCE(json_extract(payload,'$.path'),''), \
+                       COALESCE(CAST(json_extract(payload,'$.method') AS TEXT),''), \
+                       COALESCE(CAST(json_extract(payload,'$.path') AS TEXT),''), \
                        CAST(COALESCE(json_extract(payload,'$.status'),0) AS INTEGER), \
-                       COALESCE(json_extract(payload,'$.reason'),''), \
-                       COALESCE(json_extract(payload,'$.protocol'),''), \
-                       COALESCE(json_extract(payload,'$.model'),''), \
+                       COALESCE(CAST(json_extract(payload,'$.reason') AS TEXT),''), \
+                       COALESCE(CAST(json_extract(payload,'$.protocol') AS TEXT),''), \
+                       COALESCE(CAST(json_extract(payload,'$.model') AS TEXT),''), \
                        COALESCE(CAST(json_extract(payload,'$.sid') AS TEXT), CAST(json_extract(payload,'$.session_id') AS TEXT), ''), \
-                       COALESCE(json_extract(payload,'$.stream_mode'),''), \
-                       COALESCE(json_extract(payload,'$.stream_actual'),''), \
+                       COALESCE(CAST(json_extract(payload,'$.stream_mode') AS TEXT),''), \
+                       COALESCE(CAST(json_extract(payload,'$.stream_actual') AS TEXT),''), \
                        CAST(COALESCE(json_extract(payload,'$.unknown_shape'),0) AS INTEGER), \
                        CAST(COALESCE(json_extract(payload,'$.count'),0) AS INTEGER), \
                        CAST(COALESCE(json_extract(payload,'$.restored'),0) AS INTEGER), \
@@ -330,45 +433,79 @@ impl EventStore {
                        CAST(COALESCE(json_extract(payload,'$.resp_bytes'),0) AS INTEGER), \
                        CAST(COALESCE(json_array_length(json_extract(payload,'$.items')),0) AS INTEGER), \
                        CAST(COALESCE(json_array_length(json_extract(payload,'$.request_headers')),0) AS INTEGER), \
-                       CAST(COALESCE(json_extract(payload,'$.warned'),0) AS INTEGER) \
+                       CAST(COALESCE(json_extract(payload,'$.warned'),0) AS INTEGER), id \
                      FROM events{where_sql} ORDER BY id DESC LIMIT ? OFFSET ?"
                 ))
                 .ok()?;
             let mut page_binds = binds;
-            page_binds.push(rusqlite::types::Value::Integer(limit as i64));
-            page_binds.push(rusqlite::types::Value::Integer(offset as i64));
+            // 多取一条用来判断 has_more，省掉一次 COUNT 查询。
+            page_binds.push(rusqlite::types::Value::Integer(
+                limit.saturating_add(1) as i64
+            ));
+            // 有游标时不再用 OFFSET（否则又回到 O(offset) 扫描）。
+            let effective_offset = if before_id.is_some() { 0 } else { offset };
+            page_binds.push(rusqlite::types::Value::Integer(effective_offset as i64));
+            // 先取 rowid：即使后面字段解码失败，游标也要能跨过这一行 ——
+            // 否则「整页坏行」时 has_more=true 却没有游标，后面的正常日志永远翻不到。
             let rows = stmt
                 .query_map(rusqlite::params_from_iter(page_binds.iter()), |r| {
-                    Ok(EventSummary {
-                        id: r.get::<_, i64>(0)?.max(0) as u64,
-                        ts: r.get::<_, f64>(1)?,
-                        event_type: r.get::<_, String>(2)?,
-                        method: r.get::<_, String>(3)?,
-                        path: r.get::<_, String>(4)?,
-                        status: r.get::<_, i64>(5)?.clamp(0, u16::MAX as i64) as u16,
-                        reason: r.get::<_, String>(6)?,
-                        protocol: r.get::<_, String>(7)?,
-                        model: r.get::<_, String>(8)?,
-                        session_id: r.get::<_, String>(9)?,
-                        stream_mode: r.get::<_, String>(10)?,
-                        stream_actual: r.get::<_, String>(11)?,
-                        unknown_shape: r.get::<_, i64>(12)? != 0,
-                        count: r.get::<_, i64>(13)?.max(0) as usize,
-                        restored: r.get::<_, i64>(14)?.max(0) as usize,
-                        unresolved: r.get::<_, i64>(15)?.max(0) as usize,
-                        mask_ms: r.get::<_, Option<f64>>(16)?,
-                        req_bytes: r.get::<_, i64>(17)?.max(0) as usize,
-                        resp_bytes: r.get::<_, i64>(18)?.max(0) as usize,
-                        item_count: r.get::<_, i64>(19)?.max(0) as usize,
-                        header_count: r.get::<_, i64>(20)?.max(0) as usize,
-                        warned: r.get::<_, i64>(21)?.max(0) as usize,
-                    })
+                    let rid = r.get::<_, i64>(22).unwrap_or(0).max(0) as u64;
+                    let parsed = (|| -> rusqlite::Result<EventSummary> {
+                        Ok(EventSummary {
+                            id: r.get::<_, i64>(0)?.max(0) as u64,
+                            ts: r.get::<_, f64>(1)?,
+                            event_type: r.get::<_, String>(2)?,
+                            method: r.get::<_, String>(3)?,
+                            path: r.get::<_, String>(4)?,
+                            status: r.get::<_, i64>(5)?.clamp(0, u16::MAX as i64) as u16,
+                            reason: r.get::<_, String>(6)?,
+                            protocol: r.get::<_, String>(7)?,
+                            model: r.get::<_, String>(8)?,
+                            session_id: r.get::<_, String>(9)?,
+                            stream_mode: r.get::<_, String>(10)?,
+                            stream_actual: r.get::<_, String>(11)?,
+                            unknown_shape: r.get::<_, i64>(12)? != 0,
+                            count: r.get::<_, i64>(13)?.max(0) as usize,
+                            restored: r.get::<_, i64>(14)?.max(0) as usize,
+                            unresolved: r.get::<_, i64>(15)?.max(0) as usize,
+                            mask_ms: r.get::<_, Option<f64>>(16)?,
+                            req_bytes: r.get::<_, i64>(17)?.max(0) as usize,
+                            resp_bytes: r.get::<_, i64>(18)?.max(0) as usize,
+                            item_count: r.get::<_, i64>(19)?.max(0) as usize,
+                            header_count: r.get::<_, i64>(20)?.max(0) as usize,
+                            warned: r.get::<_, i64>(21)?.max(0) as usize,
+                            // 表自增行号：分页游标必须用它（payload id 会漂移）
+                            rowid: rid,
+                        })
+                    })();
+                    Ok((rid, parsed.ok()))
                 })
                 .ok()?;
-            Some(rows.filter_map(|r| r.ok()).collect())
+            let mut out = Vec::with_capacity(limit.min(64));
+            let mut last_rowid: Option<u64> = None;
+            let mut has_more = false;
+            let mut seen = 0usize;
+            for row in rows {
+                seen += 1;
+                if seen > limit {
+                    // 探针行：只用于判断 has_more，**不参与游标**（否则会跳过一行）
+                    has_more = true;
+                    break;
+                }
+                match row {
+                    Ok((rid, Some(s))) => {
+                        last_rowid = Some(rid);
+                        out.push(s);
+                    }
+                    // 坏行也算「已消费」：游标必须越过它，否则会卡在同一页
+                    Ok((rid, None)) => last_rowid = Some(rid),
+                    Err(_) => {}
+                }
+            }
+            Some((out, has_more, last_rowid))
         })()
-        .unwrap_or_default();
-        (events, total)
+        .unwrap_or((Vec::new(), false, None));
+        (page.0, total, page.1, page.2)
     }
 
     /// 按事件 id 取单条（内存 ring 已淘汰时给详情页兜底）。
@@ -382,12 +519,15 @@ impl EventStore {
     /// `ORDER BY (… IS NULL)` 让真有 payload id 的行优先命中，避免与 rowid 撞车时选错。
     pub fn fetch_event_by_id(&self, id: u64) -> Option<Event> {
         let conn = open_read(&self.path).ok()?;
+        // WHERE 用 EVENT_ID_EXPR（与 idx_events_eid 同表达式，否则走不上索引）；
+        // 坏 JSON 的键为 NULL，等值查询天然跳过 —— 一条坏 payload 不再让详情整体 404。
+        // 候选行都已 json_valid，ORDER BY 里的 json_extract 不会再抛 malformed JSON。
         let payload: String = conn
             .query_row(
-                "SELECT payload FROM events \
-                 WHERE json_valid(payload) \
-                   AND CAST(COALESCE(json_extract(payload,'$.id'), id) AS INTEGER) = ?1 \
-                 ORDER BY (json_extract(payload,'$.id') IS NULL) LIMIT 1",
+                &format!(
+                    "SELECT payload FROM events WHERE {EVENT_ID_EXPR} = ?1 \
+                     ORDER BY (json_extract(payload,'$.id') IS NULL) LIMIT 1"
+                ),
                 params![id as i64],
                 |r| r.get(0),
             )
@@ -547,6 +687,18 @@ impl EventStore {
             return Err("clear_events_failed: 写线程超时或提交失败".into());
         }
         Ok(())
+    }
+
+    /// 事件表「代」：clear 时递增。
+    ///
+    /// 为什么需要：clear 会 `DELETE FROM sqlite_sequence` 让 rowid 从 1 重新开始，
+    /// 客户端手里的旧游标（rowid）会指到**新**数据上，表现为翻页跳行/重复。
+    /// 请求带上 generation，服务端不匹配就让前端回首页。
+    pub fn generation(&self) -> u64 {
+        let Ok(conn) = open_read(&self.path) else {
+            return 0;
+        };
+        read_generation(&conn)
     }
 
     /// 清空审计事件（同样走写线程）。
@@ -1025,6 +1177,26 @@ CREATE INDEX IF NOT EXISTS idx_trace_ts ON trace_blobs(ts);
 CREATE INDEX IF NOT EXISTS idx_trace_sid ON trace_blobs(sid);
 "#,
     )?;
+    // 详情查询的表达式索引（表达式取自 EVENT_ID_EXPR，与查询逐字一致）。
+    //
+    // 为什么必须有：详情按「payload 里的 id」过滤，改造前是裸表达式，主键索引
+    // 用不上 → 每次点开日志都全表扫 + 逐行解析 JSON（实测 10 万条约 4.0s）。
+    // 建索引后同一查询走索引（实测约 3ms）。
+    //
+    // 一次性成本：扫全表求值该表达式（实测 3.42s / 10 万条 / 1.69GB）；
+    // IF NOT EXISTS 保证只付一次。耗时过长时打 warn，便于大库排查启动变慢。
+    let t0 = std::time::Instant::now();
+    conn.execute(
+        &format!("CREATE INDEX IF NOT EXISTS idx_events_eid ON events({EVENT_ID_EXPR})"),
+        [],
+    )?;
+    let elapsed = t0.elapsed();
+    if elapsed.as_secs_f64() > 5.0 {
+        tracing::warn!(
+            elapsed_ms = elapsed.as_millis() as u64,
+            "事件 id 表达式索引构建耗时较长（大库仅首次启动慢一次）"
+        );
+    }
     Ok(())
 }
 
@@ -1093,6 +1265,9 @@ fn write_mappings(
 fn writer_loop(path: &Path, rx: Receiver<StoreMsg>, stats: Arc<Mutex<WriterStats>>) {
     let mut batch: Vec<StoreMsg> = Vec::new();
     let mut last_write = std::time::Instant::now();
+    // 未完成的清理分片存在写线程**本地**，不靠自投递：
+    // 队列满时 try_send 会失败，清理任务就凭空消失了。
+    let mut pending_prune: Option<(i64, usize)> = None;
 
     let try_connect = |path: &Path| -> Option<Connection> {
         let c = Connection::open(path).ok()?;
@@ -1103,6 +1278,10 @@ fn writer_loop(path: &Path, rx: Receiver<StoreMsg>, stats: Arc<Mutex<WriterStats
     let mut conn: Option<Connection> = try_connect(path);
 
     loop {
+        // 上一轮没做完的清理先排回批次，保证一定能拿到独立事务继续。
+        if let Some((days, max_rows)) = pending_prune.take() {
+            batch.push(StoreMsg::Prune { days, max_rows });
+        }
         // 阻塞取第一条，带超时以便定期 flush
         let msg = rx.recv_timeout(std::time::Duration::from_millis(500));
         match msg {
@@ -1113,7 +1292,10 @@ fn writer_loop(path: &Path, rx: Receiver<StoreMsg>, stats: Arc<Mutex<WriterStats
             // 屏障：立即落盘，不等「满批或 500ms」阈值（否则 sync() 要白等一拍）
             Ok(m @ StoreMsg::Flush(_)) => {
                 batch.push(m);
-                flush_batch(&mut conn, &mut batch, &stats, path);
+                // 屏障分支同样要接住续排请求（早先直接丢弃，清理只做了第一个分片）
+                if let Some(req) = flush_batch(&mut conn, &mut batch, &stats, path) {
+                    pending_prune = Some(req);
+                }
                 last_write = std::time::Instant::now();
             }
             Ok(m) => batch.push(m),
@@ -1125,7 +1307,9 @@ fn writer_loop(path: &Path, rx: Receiver<StoreMsg>, stats: Arc<Mutex<WriterStats
         }
         // 批量或超时触发写入
         if batch.len() >= BATCH_SIZE || last_write.elapsed().as_millis() >= 500 {
-            flush_batch(&mut conn, &mut batch, &stats, path);
+            if let Some(req) = flush_batch(&mut conn, &mut batch, &stats, path) {
+                pending_prune = Some(req);
+            }
             last_write = std::time::Instant::now();
         }
         if let Ok(mut s) = stats.lock() {
@@ -1142,9 +1326,9 @@ fn flush_batch(
     batch: &mut Vec<StoreMsg>,
     stats: &Arc<Mutex<WriterStats>>,
     path: &Path,
-) {
+) -> Option<(i64, usize)> {
     if batch.is_empty() {
-        return;
+        return None;
     }
     // DB 不可用时尝试重连（故障恢复）
     if conn.is_none() {
@@ -1156,16 +1340,22 @@ fn flush_batch(
                 s.dead_letters += batch.len() as u64;
             }
             batch.clear();
-            return;
+            return None;
         }
     }
     // 先把连接与消息都取出来（避免借用期间修改 conn）
     let msgs: Vec<StoreMsg> = std::mem::take(batch);
-    let Some(c) = conn.take() else { return };
+    let c = conn.take()?;
     let mut written = 0u64;
     let mut failed = 0u64;
     let mut clear_failed = false;
     let mut reconnect = false;
+    // 清理分片没做完时，交给写线程下一轮继续（每轮一个独立事务）。
+    let mut prune_again: Option<(i64, usize)> = None;
+    // 同一批里可能有多条 Prune（用户连续改保留策略）：只执行**最新**那条。
+    // 否则旧策略（例如 20 万条上限）会先把这一批删掉，用户刚放宽的设置形同虚设。
+    let latest_prune = latest_prune_policy(&msgs);
+    let mut prune_done = false;
     // 屏障回执必须等 commit 之后再发：先发会让调用方在事务尚未落盘时就去读库
     let mut flush_replies: Vec<std::sync::mpsc::Sender<bool>> = Vec::new();
     match c.unchecked_transaction() {
@@ -1211,8 +1401,25 @@ fn flush_batch(
                             failed += 1;
                         }
                     }
-                    StoreMsg::Prune(days) => {
-                        let _ = prune_events(&tx, *days);
+                    StoreMsg::Prune { .. } => {
+                        // 只执行一次，且用整批里**最新**的策略（见 latest_prune）。
+                        if prune_done {
+                            continue;
+                        }
+                        prune_done = true;
+                        if let Some((days, max_rows)) = latest_prune {
+                            // 每次只处理**一个分片**并随批次一起提交：整表删完再提交会
+                            // 长时间持有写锁，sleep 让路也就失去意义。
+                            let cutoff = crate::store::events::now_secs() - (days as f64) * 86400.0;
+                            let shard =
+                                prune_events_shard(&tx, cutoff, PRUNE_SHARD).unwrap_or_default();
+                            let by_cap = enforce_row_cap(&tx, max_rows, PRUNE_SHARD).unwrap_or(0);
+                            written += (shard.events + shard.audit + shard.traces + by_cap) as u64;
+                            // 任一张表删满一个分片，都说明可能还有剩余，交给下一批继续。
+                            if shard.hit_limit(PRUNE_SHARD) || by_cap >= PRUNE_SHARD {
+                                prune_again = Some((days, max_rows));
+                            }
+                        }
                     }
                     StoreMsg::ClearEvents => {
                         let r = tx.execute_batch(
@@ -1220,6 +1427,9 @@ fn flush_batch(
                              DELETE FROM events; DELETE FROM daily_words; \
                              DELETE FROM trace_blobs; \
                              DELETE FROM sqlite_sequence WHERE name='events'; \
+                             INSERT INTO meta(key,value) VALUES('events_generation','1') \
+                               ON CONFLICT(key) DO UPDATE SET \
+                               value = CAST(CAST(value AS INTEGER) + 1 AS TEXT); \
                              RELEASE clear_events;",
                         );
                         if r.is_err() {
@@ -1292,6 +1502,12 @@ fn flush_batch(
     let ok = !reconnect && !clear_failed;
     for reply in flush_replies {
         let _ = reply.send(ok);
+    }
+    // 清理没做完：由写线程在**下一批**（独立事务）继续，避免长时间占写锁。
+    if ok {
+        prune_again
+    } else {
+        None
     }
 }
 
@@ -1459,13 +1675,104 @@ fn write_audit(conn: &Connection, ev: &AuditEvent) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn prune_events(conn: &Connection, retention_days: i64) -> rusqlite::Result<usize> {
-    let cutoff = crate::store::events::now_secs() - (retention_days as f64) * 86400.0;
-    let n = conn.execute("DELETE FROM events WHERE ts < ?1", params![cutoff])?;
-    let _ = conn.execute("DELETE FROM audit_events WHERE ts < ?1", params![cutoff]);
+/// 保留期清理的**单个分片**：只删最多 `limit` 行，由写线程下一批继续。
+///
+/// 为什么分片：整表删完再提交会长时间持有写锁，`sleep` 让路也就没有意义。
+/// 取一批消息里**最后一条** Prune 的策略（用户最新意图）。
+///
+/// 同一批里可能攒了多条 Prune（例如清理尚未跑完时用户又改了保留设置）：
+/// 只执行最新那条，避免旧策略在本批继续多删。
+fn latest_prune_policy(msgs: &[StoreMsg]) -> Option<(i64, usize)> {
+    msgs.iter().rev().find_map(|m| match m {
+        StoreMsg::Prune { days, max_rows } => Some((*days, *max_rows)),
+        _ => None,
+    })
+}
+
+/// 读「事件表代」；失败按 0 处理（与旧行为一致）。
+fn read_generation(conn: &Connection) -> u64 {
+    conn.query_row(
+        "SELECT value FROM meta WHERE key='events_generation'",
+        [],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+    .and_then(|s| s.parse::<u64>().ok())
+    .unwrap_or(0)
+}
+
+/// 一个清理分片在各表上的删除条数。
+///
+/// 必须**分表**返回：只按 events 的条数判断「是否还有剩余」时，
+/// 若 events 已经删干净、而 audit/trace 还有大量过期行，清理会提前收工。
+#[derive(Default, Clone, Copy)]
+struct PruneShard {
+    events: usize,
+    audit: usize,
+    traces: usize,
+}
+
+impl PruneShard {
+    fn hit_limit(&self, limit: usize) -> bool {
+        self.events >= limit || self.audit >= limit || self.traces >= limit
+    }
+}
+
+fn prune_events_shard(
+    conn: &Connection,
+    cutoff: f64,
+    limit: usize,
+) -> rusqlite::Result<PruneShard> {
+    let events = conn.execute(
+        "DELETE FROM events WHERE id IN (SELECT id FROM events WHERE ts < ?1 LIMIT ?2)",
+        params![cutoff, limit as i64],
+    )?;
+    let audit = conn
+        .execute(
+            "DELETE FROM audit_events WHERE id IN (SELECT id FROM audit_events WHERE ts < ?1 LIMIT ?2)",
+            params![cutoff, limit as i64],
+        )
+        .unwrap_or(0);
     // 诊断环也按同一保留期清理（一般由「保留最近 N 条」先淘汰，这里是兜底）
-    let _ = conn.execute("DELETE FROM trace_blobs WHERE ts < ?1", params![cutoff]);
-    Ok(n)
+    let traces = conn
+        .execute(
+            "DELETE FROM trace_blobs WHERE id IN (SELECT id FROM trace_blobs WHERE ts < ?1 LIMIT ?2)",
+            params![cutoff, limit as i64],
+        )
+        .unwrap_or(0);
+    Ok(PruneShard {
+        events,
+        audit,
+        traces,
+    })
+}
+
+/// 条数上限：把 events 压回 `max_rows` 以内（同样只处理一个分片）。
+///
+/// 阈值取「第 max_rows 新」的真实 rowid，而不是 `MAX(id) - max_rows` ——
+/// id 有洞（clear/prune 留下的空洞）时后者会多删。
+fn enforce_row_cap(conn: &Connection, max_rows: usize, limit: usize) -> rusqlite::Result<usize> {
+    if max_rows == 0 {
+        return Ok(0);
+    }
+    let total: i64 = conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
+    if total <= max_rows as i64 {
+        return Ok(0);
+    }
+    let threshold: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM events ORDER BY id DESC LIMIT 1 OFFSET ?1",
+            params![max_rows.saturating_sub(1) as i64],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(t) = threshold else {
+        return Ok(0);
+    };
+    conn.execute(
+        "DELETE FROM events WHERE id IN (SELECT id FROM events WHERE id < ?1 LIMIT ?2)",
+        params![t, limit as i64],
+    )
 }
 
 /// 事件 → 库内 payload（供测试与迁移用）。
@@ -1669,8 +1976,9 @@ mod tests {
             )
             .unwrap();
         }
-        let (rows, total) = store.fetch_event_summaries(10, 0, None, None);
-        assert_eq!(total, 1, "坏行不得进 total");
+        let (rows, total, has_more, _) = store.fetch_event_summaries(10, 0, None, None, None);
+        assert_eq!(total, Some(1), "坏行不得进 total");
+        assert!(!has_more, "只有 1 条，不应有下一页");
         assert_eq!(rows.len(), 1, "Python 字符串 status 不得让整行被丢弃");
         assert_eq!(rows[0].id, 9001);
         assert_eq!(rows[0].status, 0, "字符串状态按 Python 兼容语义落 0");
@@ -1698,8 +2006,9 @@ mod tests {
             .unwrap();
             conn.last_insert_rowid()
         };
-        let (rows, total) = store.fetch_event_summaries(10, 0, None, None);
-        assert_eq!(total, 1);
+        let (rows, total, has_more, _) = store.fetch_event_summaries(10, 0, None, None, None);
+        assert_eq!(total, Some(1));
+        assert!(!has_more);
         assert_eq!(rows.len(), 1);
         assert_eq!(
             rows[0].id as i64, rowid,
@@ -1942,5 +2251,311 @@ mod tests {
             store.fetch_trace("s").is_none(),
             "清空日志必须连完整报文一起清"
         );
+    }
+
+    /// 回归（性能 + 正确性）：详情查询必须命中表达式索引，且坏 payload 不能让
+    /// 其他事件查不到、更不能让整个查询报 malformed JSON。
+    #[test]
+    fn fetch_event_by_id_uses_expression_index_and_survives_bad_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EventStore::open(dir.path()).unwrap();
+        let mut ev = sample_event(EventType::Mask, "PHONE", "13800138000", false);
+        ev.id = 42;
+        store.enqueue(ev);
+        store.sync();
+
+        // 模拟磁盘损坏 / 半截写入：插一条非法 JSON
+        {
+            let conn = Connection::open(store.path()).unwrap();
+            conn.execute(
+                "INSERT INTO events (ts, type, payload) VALUES (?1, 'MASK', ?2)",
+                rusqlite::params![1.0_f64, "not-json-at-all"],
+            )
+            .unwrap();
+        }
+
+        // 正常事件仍然可查（改造前：坏行会让整条查询抛 malformed JSON → 404）
+        let got = store.fetch_event_by_id(42).expect("正常事件必须能取到");
+        assert_eq!(got.id, 42);
+
+        // 坏行自身不参与等值匹配（返回 None，不报错）
+        assert!(
+            store.fetch_event_by_id(1).is_none(),
+            "坏 payload 不应被等值查询命中"
+        );
+
+        // 查询计划必须用到表达式索引，否则性能优化等于没做
+        let conn = Connection::open(store.path()).unwrap();
+        let plan: Vec<String> = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN SELECT payload FROM events WHERE {EVENT_ID_EXPR} = ?1"
+            ))
+            .unwrap()
+            .query_map(rusqlite::params![42_i64], |r| r.get::<_, String>(3))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
+        assert!(
+            plan.iter().any(|p| p.contains("idx_events_eid")),
+            "详情查询必须命中 idx_events_eid，实际计划: {plan:?}"
+        );
+    }
+
+    /// 回归：payload 里显式 id 优先于 rowid 兜底。
+    ///
+    /// 场景：rowid=1 的行 payload.id=5；rowid=5 的行缺 payload.id（兜底也是 5）。
+    /// 两者键相同，必须返回「有显式 payload.id」的那条（对齐改造前的 ORDER BY 语义）。
+    #[test]
+    fn fetch_event_by_id_prefers_payload_id_over_rowid_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EventStore::open(dir.path()).unwrap();
+        store.sync();
+        {
+            let conn = Connection::open(store.path()).unwrap();
+            conn.execute(
+                "INSERT INTO events (ts, type, payload) VALUES (?1, 'MASK', ?2)",
+                rusqlite::params![
+                    1.0_f64,
+                    r#"{"id":5,"ts":1.0,"type":"MASK","path":"/explicit"}"#
+                ],
+            )
+            .unwrap();
+            for i in 0..4 {
+                conn.execute(
+                    "INSERT INTO events (ts, type, payload) VALUES (?1, 'MASK', ?2)",
+                    rusqlite::params![
+                        2.0_f64 + i as f64,
+                        format!(r#"{{"ts":1.0,"type":"MASK","path":"/filler{i}"}}"#)
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        let got = store
+            .fetch_event_by_id(5)
+            .expect("应命中显式 payload.id 那条");
+        assert_eq!(
+            got.path, "/explicit",
+            "显式 payload.id 必须优先于 rowid 兜底"
+        );
+    }
+
+    /// 回归：有筛选时不做精确 COUNT（避免与取页 LIKE 双扫），并正确给出 has_more。
+    #[test]
+    fn summaries_skip_count_when_filtered_and_report_has_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EventStore::open(dir.path()).unwrap();
+        for i in 0..5 {
+            let mut ev = sample_event(EventType::Mask, "PHONE", "13800138000", false);
+            ev.id = i + 1;
+            ev.path = format!("/p{i}");
+            store.enqueue(ev);
+        }
+        store.sync();
+
+        // 无筛选：精确 total，且 has_more 反映是否还有下一页
+        let (rows, total, has_more, _) = store.fetch_event_summaries(2, 0, None, None, None);
+        assert_eq!(total, Some(5), "无筛选时必须给精确总数");
+        assert_eq!(rows.len(), 2);
+        assert!(has_more, "5 条取 2 条，必须还有下一页");
+
+        let (rows2, total2, has_more2, _) = store.fetch_event_summaries(10, 0, None, None, None);
+        assert_eq!(total2, Some(5));
+        assert_eq!(rows2.len(), 5);
+        assert!(!has_more2, "取完了就不该有下一页");
+
+        // 有筛选：不做精确统计
+        let (rows3, total3, has_more3, _) =
+            store.fetch_event_summaries(10, 0, None, Some("/p3"), None);
+        assert_eq!(total3, None, "有筛选时不应执行精确 COUNT");
+        assert_eq!(rows3.len(), 1);
+        assert!(!has_more3);
+
+        // 有筛选且超过一页：has_more 必须由 limit+1 判定
+        let (rows4, total4, has_more4, _) =
+            store.fetch_event_summaries(1, 0, None, Some("/p"), None);
+        assert_eq!(total4, None);
+        assert_eq!(rows4.len(), 1);
+        assert!(has_more4, "还有匹配项时必须置 has_more");
+    }
+
+    /// 回归：keyset 游标用 rowid（不是 payload id），翻页不重不漏，且 total 不缩水。
+    #[test]
+    fn summaries_cursor_paging_uses_rowid_and_keeps_total() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EventStore::open(dir.path()).unwrap();
+        for i in 0..5 {
+            let mut ev = sample_event(EventType::Mask, "PHONE", "13800138000", false);
+            ev.id = 100 + i; // 刻意让 payload id 与 rowid 不同
+            store.enqueue(ev);
+        }
+        store.sync();
+
+        let (p1, t1, m1, _) = store.fetch_event_summaries(2, 0, None, None, None);
+        assert_eq!(p1.len(), 2);
+        assert_eq!(t1, Some(5));
+        assert!(m1);
+        assert_ne!(p1[0].rowid, p1[0].id, "本用例刻意构造 rowid != payload id");
+        let cursor = p1.last().unwrap().rowid;
+
+        let (p2, t2, m2, _) = store.fetch_event_summaries(2, 0, None, None, Some(cursor));
+        assert_eq!(p2.len(), 2);
+        assert_eq!(t2, Some(5), "游标是主键范围，不应让 total 缩水");
+        assert!(m2);
+        assert!(p2.iter().all(|e| e.rowid < cursor), "游标页必须更旧");
+        assert!(
+            p2.iter().all(|e| !p1.iter().any(|x| x.rowid == e.rowid)),
+            "翻页不得重复"
+        );
+
+        let last = p2.last().unwrap().rowid;
+        let (p3, _, m3, _) = store.fetch_event_summaries(2, 0, None, None, Some(last));
+        assert_eq!(p3.len(), 1);
+        assert!(!m3, "最后一页不应有 has_more");
+    }
+
+    /// 回归：字段类型不兼容（如 path 是数字）的行不能被丢弃，也不能让 has_more 误判。
+    #[test]
+    fn summaries_survive_type_mismatched_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EventStore::open(dir.path()).unwrap();
+        store.sync();
+        {
+            let conn = Connection::open(store.path()).unwrap();
+            conn.execute(
+                "INSERT INTO events (ts,type,payload) VALUES (?1,'MASK',?2)",
+                rusqlite::params![1.0_f64, r#"{"ts":1.0,"type":"MASK","path":123,"count":1}"#],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO events (ts,type,payload) VALUES (?1,'MASK',?2)",
+                rusqlite::params![
+                    2.0_f64,
+                    r#"{"ts":2.0,"type":"MASK","path":"/ok","count":1}"#
+                ],
+            )
+            .unwrap();
+        }
+        // 第一页是最新的那行（/ok）
+        let (rows, _, has_more, _) = store.fetch_event_summaries(1, 0, None, None, None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path, "/ok");
+        assert!(has_more, "后面还有一行，必须置 has_more");
+
+        // 第二页才是 path 为数字的脏行：必须能取出来，且 CAST 成字符串
+        let (rows2, _, has_more2, _) =
+            store.fetch_event_summaries(1, 0, None, None, Some(rows[0].rowid));
+        assert_eq!(rows2.len(), 1, "类型不兼容的行不应被静默丢弃");
+        assert_eq!(rows2[0].path, "123", "数字 path 应 CAST 成字符串");
+        assert!(!has_more2);
+    }
+
+    /// 回归：clear 会重置 sqlite_sequence，必须递增 generation 让旧游标失效。
+    #[test]
+    fn clear_bumps_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EventStore::open(dir.path()).unwrap();
+        assert_eq!(store.generation(), 0);
+        store.enqueue(sample_event(EventType::Mask, "PHONE", "1", false));
+        store.sync();
+        store.clear_events().unwrap();
+        assert_eq!(store.generation(), 1);
+        store.clear_events().unwrap();
+        assert_eq!(store.generation(), 2);
+    }
+
+    /// 回归：条数上限必须只保留最新 N 条（阈值取「第 N 新」的真实 rowid）。
+    #[test]
+    fn prune_row_cap_keeps_newest() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EventStore::open(dir.path()).unwrap();
+        for i in 0..10 {
+            let mut ev = sample_event(EventType::Mask, "PHONE", "13800138000", false);
+            ev.id = i + 1;
+            store.enqueue(ev);
+        }
+        store.sync();
+        store.prune_with_cap(7, 5);
+        store.sync();
+        let (rows, total, _, _) = store.fetch_event_summaries(100, 0, None, None, None);
+        assert_eq!(total, Some(5), "条数上限应把 events 压到 5 条");
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0].id, 10, "必须保留最新的那条");
+        assert_eq!(rows[4].id, 6, "最旧的应被删掉");
+    }
+
+    /// 回归：清理分片是否「还有剩余」必须分表判断（events 删干净了，
+    /// audit/trace 可能还有大量过期行）。
+    #[test]
+    fn prune_shard_hit_limit_checks_every_table() {
+        let s = PruneShard {
+            events: 0,
+            audit: 2000,
+            traces: 0,
+        };
+        assert!(s.hit_limit(2000), "audit 删满也必须续排");
+        let s2 = PruneShard {
+            events: 0,
+            audit: 1,
+            traces: 0,
+        };
+        assert!(!s2.hit_limit(2000));
+    }
+
+    /// 回归：导出的「还有更多」必须按 SQL 原始行数判断，不能按解码成功数反推。
+    #[test]
+    fn fetch_events_page_has_more_uses_raw_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EventStore::open(dir.path()).unwrap();
+        store.sync();
+        {
+            let conn = Connection::open(store.path()).unwrap();
+            // 先插正常行、再插脏行：ORDER BY id DESC 时脏行才是「最新」的那条
+            conn.execute(
+                "INSERT INTO events (ts,type,payload) VALUES (?1,'MASK',?2)",
+                rusqlite::params![1.0_f64, r#"{"ts":1.0,"type":"MASK","path":"/ok"}"#],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO events (ts,type,payload) VALUES (?1,'MASK',?2)",
+                rusqlite::params![
+                    2.0_f64,
+                    // type 必须是字符串；给数字会让反序列化失败（模拟脏行）
+                    r#"{"ts":2.0,"type":123,"path":"/bad"}"#
+                ],
+            )
+            .unwrap();
+        }
+        let (rows, total, has_more) = store.fetch_events_page(1, 0, None, None);
+        assert!(rows.is_empty(), "最新的那行不可反序列化");
+        assert_eq!(total, Some(2));
+        assert!(has_more, "后面还有正常行，必须标 has_more");
+    }
+
+    /// 回归：同一批里多条 Prune 时只认**最新**策略（用户放宽保留设置后不能被旧策略继续删）。
+    #[test]
+    fn latest_prune_policy_wins_within_batch() {
+        let msgs = vec![
+            StoreMsg::Prune {
+                days: 7,
+                max_rows: 200_000,
+            },
+            StoreMsg::Event(Box::new(sample_event(
+                EventType::Mask,
+                "PHONE",
+                "13800138000",
+                false,
+            ))),
+            StoreMsg::Prune {
+                days: 30,
+                max_rows: 0,
+            },
+        ];
+        assert_eq!(
+            latest_prune_policy(&msgs),
+            Some((30, 0)),
+            "必须取批次里最后一条策略"
+        );
+        assert_eq!(latest_prune_policy(&[]), None);
     }
 }

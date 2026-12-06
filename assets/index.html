@@ -246,7 +246,12 @@
             </select>
             <input id="logSearch" type="search" class="grow-sm"
                    placeholder="搜索 路径 / 模型 / 原文 / 占位符" aria-label="搜索日志" />
-            <label class="switch-inline" title="每 5 秒刷新列表；保持当前页与选中项">
+            <select id="logLimit" aria-label="每页条数" title="每页条数（上限 200，避免一次渲染过多行）">
+              <option value="50">50 条/页</option>
+              <option value="100" selected>100 条/页</option>
+              <option value="200">200 条/页</option>
+            </select>
+            <label class="switch-inline" title="每 10 秒刷新列表；搜索时暂停；保持当前页与选中项">
               <input type="checkbox" id="logAuto" /> 自动刷新
             </label>
             <button class="btn btn-sm" id="logRefresh">刷新</button>
@@ -438,10 +443,20 @@
           </div>
         </div>
         <div class="setting-row">
+          <label class="setting-label" for="ipv4SkipNetBroadcast">IPv4 网络号/广播地址</label>
+          <div class="setting-control">
+            <label class="switch-inline" title="按 /24 假设：末段 0 或 255 不视为主机地址；显式 CIDR（如 10.0.0.0/8）仍会脱敏。代价：/23 及更大子网里这类地址可能是合法主机。">
+              <input type="checkbox" id="ipv4SkipNetBroadcast" /> 跳过末段 0/255（默认开）
+            </label>
+          </div>
+        </div>
+        <div class="setting-row">
           <label class="setting-label" for="retentionDays">日志保留</label>
           <div class="setting-control">
             <input id="retentionDays" type="number" class="narrow" />
-            <span class="hint">天</span>
+            <span class="hint">天，或最多</span>
+            <input id="logMaxRows" type="number" class="narrow" min="0" max="5000000" step="10000" />
+            <span class="hint">条（任一达到即清理；0 = 不限条数）</span>
           </div>
         </div>
       </div>

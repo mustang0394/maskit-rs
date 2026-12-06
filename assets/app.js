@@ -361,10 +361,10 @@
     JWT: 'JWT 令牌', LANDLINE: '固定电话',
     MAC: 'MAC 地址', PHONE: '手机号', PLATE: '车牌号', PRIVATE_KEY: 'PEM / OpenSSH 私钥',
     SECRET: '键值对凭据（password=…）', SSH_PUBKEY: 'SSH 公钥（rsa / ed25519 / ecdsa）',
-    TOKEN: 'Bearer Token', USCC: '统一社会信用代码',
+    TG_BOT_TOKEN: 'Telegram Bot Token', TOKEN: 'Bearer Token', USCC: '统一社会信用代码',
   };
   // ⚠️ 必须与服务端 default_builtin_rules() 保持一致（控制台「恢复默认」按这个来）
-  const RULE_DEFAULT_ON = ['API_KEY', 'CARD', 'CONNSTR', 'EMAIL', 'IDCARD', 'LANDLINE', 'PHONE', 'SSH_PUBKEY'];
+  const RULE_DEFAULT_ON = ['API_KEY', 'CARD', 'CONNSTR', 'EMAIL', 'IDCARD', 'LANDLINE', 'PHONE', 'SSH_PUBKEY', 'TG_BOT_TOKEN'];
 
   // 事件委托只注册一次（放在 IIFE 顶层）—— 早期写在 loadRules() 里，
   // 而 loadRules 会被反复调用，每次都新建箭头函数、无法被去重，
@@ -984,7 +984,17 @@
   });
 
   /* ==================== 日志（主从双栏） ==================== */
-  const log = { type: '', q: '', offset: 0, limit: 100, total: 0, rows: [], sel: null, auto: false, timer: null };
+  const log = {
+    type: '', q: '', limit: 100,
+    total: null, totalExact: true, hasMore: false,
+    // keyset 分页：cursor = 本页的 before_id（首页为 null）；stack 存上一页的 cursor；
+    // page 只用于展示。rowid 游标与 payload id 不是一回事，别混用。
+    cursor: null, nextCursor: null, stack: [], page: 1,
+    gen: null, pendingCount: 0, dbCount: 0,
+    // 并发保护：reqId 只允许最新一次请求提交状态；loading 期间禁用翻页。
+    reqId: 0, loading: false,
+    rows: [], sel: null, auto: false, timer: null,
+  };
 
   // 定时器的「停表」与「UI 状态」必须分开。
   //
@@ -1012,17 +1022,31 @@
       if (currentPage !== 'logs') { stopLogAuto(); return; }
       // 后台标签页不刷新：省掉一次无意义的列表请求
       if (typeof document !== 'undefined' && document.hidden) return;
+      // 搜索期间暂停自动刷新：带 LIKE 的查询本身就要全表扫，5s 一刷等于持续打满。
+      if (log.q.trim()) return;
+      // 请求还在飞就别叠加（慢查询时会越积越多）
+      if (log.loading) return;
       // 保持当前页与选中项（旧实现强制 offset=0，翻页/读详情时会被拽回第一页）
       loadLogs({ detail: false }).catch(() => {});
-    }, 5000);
+    }, 10000);
   }
 
   // 页脚文案要与 log.auto **同步**：自动刷新开关一变就要重绘，
   // 否则关掉后页脚还写着「自动刷新中」（UI 与状态不一致，与上一个回归同类）。
   function renderLogMeta() {
-    const pages = Math.max(1, Math.ceil(log.total / log.limit));
-    const page = Math.floor(log.offset / log.limit) + 1;
-    $('logMeta').textContent = `共 ${log.total} 条 · 第 ${page}/${pages} 页`
+    const page = log.page;
+    let txt;
+    if (log.total == null) {
+      // 有筛选：后端不做精确 COUNT（省一次全表扫），只给下界。
+      txt = log.dbCount
+        ? `第 ${page} 页 · 本页 ${log.dbCount} 条（筛选时不做精确统计）`
+        : `第 ${page} 页 · 无更多结果`;
+    } else {
+      const pages = Math.max(1, Math.ceil(log.total / log.limit));
+      txt = `共 ${log.total} 条 · 第 ${page}/${pages} 页`;
+    }
+    $('logMeta').textContent = txt
+      + (log.pendingCount ? ` · 未落盘 ${log.pendingCount} 条` : '')
       + (log.auto ? ' · 自动刷新中' : '');
   }
 
@@ -1239,18 +1263,64 @@
 
   async function loadLogs(opts) {
     opts = opts || {};
+    // 目标分页态：只在请求成功后提交，失败/竞态都不会把游标栈搞乱。
+    const target = opts.target || { cursor: log.cursor, page: log.page, stack: log.stack };
     const q = log.q.trim();
-    const url = `/logs?limit=${log.limit}&offset=${log.offset}`
+    const url = `/logs?limit=${log.limit}`
+      + (target.cursor == null ? '&offset=0' : `&before_id=${target.cursor}`)
+      + (log.gen != null ? `&gen=${log.gen}` : '')
       + (log.type ? `&event_type=${encodeURIComponent(log.type)}` : '')
       + (q ? `&q=${encodeURIComponent(q)}` : '');
-    const data = await api(url);
-    log.rows = data.events || [];
-    log.total = data.total == null ? log.rows.length : data.total;
-    // 别的标签页「清空」或保留期清理会让 total 变小。自动刷新现在保留 offset，
-    // 若不回收页码就会停在一个永远空白的页上（旧实现每 5s 强制 offset=0 掩盖了它）。
-    if (log.offset > 0 && log.offset >= log.total) {
-      log.offset = Math.max(0, Math.floor(Math.max(0, log.total - 1) / log.limit) * log.limit);
-      return loadLogs(opts); // clamp 后必然收敛，不会无限递归
+    const my = ++log.reqId;
+    log.loading = true;
+    $('logPrev').disabled = true;
+    $('logNext').disabled = true;
+    let data;
+    try {
+      data = await api(url);
+    } finally {
+      if (my === log.reqId) {
+        log.loading = false;
+        $('logPrev').disabled = log.stack.length === 0;
+        $('logNext').disabled = !log.hasMore || log.nextCursor == null;
+      }
+    }
+    // 已有更新的请求（连续点击 / 搜索变更）：丢弃这次响应，别覆盖新状态。
+    if (my !== log.reqId) return;
+    // 期间发生过「清空」：rowid 已从 1 重来，旧游标会指到新数据，回首页重来一次。
+    if (data.generation_mismatch) {
+      log.gen = data.generation;
+      // 必须显式重置 target：否则会拿着失效游标再请求一次，甚至在同一空页上打转。
+      if (opts.resetRetried) return;
+      log.hasMore = false; log.nextCursor = null;
+      return loadLogs({
+        ...opts, resetRetried: true,
+        target: { cursor: null, page: 1, stack: [] },
+      });
+    }
+    log.cursor = target.cursor;
+    log.page = target.page;
+    log.stack = target.stack;
+    log.gen = data.generation;
+    // 未落盘事件（内存 ring）单独返回：只做首屏 overlay，不参与分页与游标，
+    // 否则 pending 占满一页时游标会指向被挤掉的 DB 行，翻页直接丢数据。
+    const pending = data.pending || [];
+    log.pendingCount = pending.length;
+    log.dbCount = (data.events || []).length;
+    log.rows = pending.concat(data.events || []);
+    // total 为 null = 有筛选、后端没做精确 COUNT（省掉与取页 LIKE 重复的全表扫）。
+    log.total = data.total == null ? null : data.total;
+    log.totalExact = data.total_exact !== false && log.total != null;
+    log.hasMore = !!data.has_more;
+    log.nextCursor = data.next_before_id == null ? null : data.next_before_id;
+    // 整页空且**确实到底**才回首页；若 has_more=true（整页都是坏行），
+    // 必须靠 nextCursor 继续往后翻，否则后面的正常日志永远看不到。
+    if ((data.events || []).length === 0 && !data.has_more && log.cursor != null) {
+      if (opts.resetRetried) return;
+      return loadLogs({
+        ...opts, resetRetried: true,
+        target: { cursor: null, page: 1, stack: [] },
+      });
     }
 
     $('logList').innerHTML = log.rows.length
@@ -1258,8 +1328,8 @@
       : emptyBox('没有符合条件的事件');
 
     renderLogMeta();
-    $('logPrev').disabled = log.offset <= 0;
-    $('logNext').disabled = log.offset + log.limit >= log.total;
+    $('logPrev').disabled = log.stack.length === 0;
+    $('logNext').disabled = !log.hasMore || log.nextCursor == null;
 
     // 选中项：优先保留原选择，否则自动选第一条
     const prevSel = log.sel;
@@ -1316,30 +1386,54 @@
       'maskit-trace-' + id + '.txt', btn);
   });
   $('logType').addEventListener('change', () => {
-    log.type = $('logType').value; log.offset = 0; log.sel = null;
-    loadLogs().catch(e => toast(e.message, true));
+    // 筛选变更必须**同步**重置分页并作废在途请求：否则「刷新」会拿新筛选 +
+    // 旧游标去查，直接跳过新筛选的首页（且旧响应会把首页结果覆盖掉）。
+    log.type = $('logType').value;
+    log.sel = null; log.cursor = null; log.stack = []; log.page = 1; log.reqId++;
+    // 旧筛选的翻页态必须一起作废：否则首页请求失败后 Next 会带旧游标再发一次。
+    log.hasMore = false; log.nextCursor = null;
+    loadLogs({ target: { cursor: null, page: 1, stack: [] } }).catch(e => toast(e.message, true));
   });
   let logSearchTimer = null;
   $('logSearch').addEventListener('input', () => {
     clearTimeout(logSearchTimer);
     logSearchTimer = setTimeout(() => {
-      log.q = $('logSearch').value; log.offset = 0; log.sel = null;
-      loadLogs().catch(e => toast(e.message, true));
+      log.q = $('logSearch').value;
+      log.sel = null; log.cursor = null; log.stack = []; log.page = 1; log.reqId++;
+      log.hasMore = false; log.nextCursor = null;
+      loadLogs({ target: { cursor: null, page: 1, stack: [] } }).catch(e => toast(e.message, true));
     }, 250);
   });
+  $('logLimit').addEventListener('change', () => {
+    // 上限 200：后端允许 2000，但一次渲染 2000 行 DOM 会明显卡顿。
+    log.limit = Math.min(200, Math.max(1, Number($('logLimit').value) || 100));
+    log.sel = null; log.cursor = null; log.stack = []; log.page = 1; log.reqId++;
+    log.hasMore = false; log.nextCursor = null;
+    loadLogs({ target: { cursor: null, page: 1, stack: [] } })
+      .catch(e => toast(e.message, true));
+  });
   $('logAuto').addEventListener('change', ev => {
-    if (ev.target.checked) { startLogAuto(); toast('已开启自动刷新（5s）'); }
+    if (ev.target.checked) { startLogAuto(); toast('已开启自动刷新（10s，搜索时暂停）'); }
     else { stopLogAuto(); toast('已关闭自动刷新'); }
   });
   $('logRefresh').addEventListener('click', () => loadLogs().catch(e => toast(e.message, true)));
   $('logPrev').addEventListener('click', () => {
-    log.offset = Math.max(0, log.offset - log.limit); log.sel = null;
-    loadLogs().catch(e => toast(e.message, true));
+    if (log.loading || !log.stack.length) return;
+    const stack = log.stack.slice(0, -1);
+    const cursor = log.stack[log.stack.length - 1];
+    log.sel = null;
+    loadLogs({ target: { cursor, page: Math.max(1, log.page - 1), stack } })
+      .catch(e => toast(e.message, true));
   });
   $('logNext').addEventListener('click', () => {
-    if (log.offset + log.limit >= log.total) return;
-    log.offset += log.limit; log.sel = null;
-    loadLogs().catch(e => toast(e.message, true));
+    if (log.loading || !log.hasMore || log.nextCursor == null) return;
+    const target = {
+      cursor: log.nextCursor,
+      page: log.page + 1,
+      stack: [...log.stack, log.cursor], // 首页压入 null，回退即回首页
+    };
+    log.sel = null;
+    loadLogs({ target }).catch(e => toast(e.message, true));
   });
   // 导出：按**当前筛选**导出（旧实现忽略筛选、且超过 2000 条静默截断）
   $('logExport').addEventListener('click', ev => {
@@ -1353,7 +1447,10 @@
   $('logClear').addEventListener('click', () => {
     if (!confirm('清空事件日志？（统计摘要保留）')) return;
     api('/logs/clear', { method: 'POST' }).then(() => {
-      toast('已清空'); log.offset = 0; log.sel = null; return loadLogs();
+      toast('已清空');
+      log.cursor = null; log.stack = []; log.page = 1; log.sel = null;
+      log.hasMore = false; log.nextCursor = null;
+      return loadLogs();
     }).catch(e => toast(e.message, true));
   });
 
@@ -1521,7 +1618,9 @@
     $('responseScan').checked = !!cfg.response_scan;
     $('streamResponse').checked = !!cfg.stream_response;
     $('cmdMode').value = cfg.command_block.mode || 'observe';
+    $('ipv4SkipNetBroadcast').checked = cfg.mask.ipv4_skip_net_broadcast !== false;
     $('retentionDays').value = cfg.log_retention_days;
+    $('logMaxRows').value = cfg.log_max_rows == null ? 200000 : cfg.log_max_rows;
     $('traceCount').value = cfg.full_trace_count == null ? 20 : cfg.full_trace_count;
     $('traceMaxMb').value = Math.max(1, Math.round((cfg.full_trace_max_bytes || 33554432) / (1024 * 1024)));
     $('traceTotalMb').value = Math.round((cfg.full_trace_total_bytes || 268435456) / (1024 * 1024));
@@ -1540,7 +1639,9 @@
       cfg.response_scan = $('responseScan').checked;
       cfg.stream_response = $('streamResponse').checked;
       cfg.command_block.mode = $('cmdMode').value;
+      cfg.mask.ipv4_skip_net_broadcast = !!$('ipv4SkipNetBroadcast').checked;
       cfg.log_retention_days = parseInt($('retentionDays').value, 10) || 7;
+      cfg.log_max_rows = Math.max(0, parseInt($('logMaxRows').value, 10) || 0);
       cfg.full_trace_count = Math.max(0, parseInt($('traceCount').value, 10) || 0);
       const traceMaxMb = parseInt($('traceMaxMb').value, 10);
       if (traceMaxMb > 0) cfg.full_trace_max_bytes = traceMaxMb * 1024 * 1024;

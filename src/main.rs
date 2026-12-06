@@ -156,7 +156,8 @@ fn main() {
             store_static.sweep(cfg.mask.session_ttl as f64);
             store_static.prune_expired();
             if let Some(es) = &es {
-                es.prune(cfg.log_retention_days as i64);
+                // 双限：按天 + 按条数（任一达到即清理）。
+                es.prune_with_cap(cfg.log_retention_days as i64, cfg.log_max_rows);
                 // 过期占位符映射清理。不清理的话 placeholder_map 会无限增长
                 // （一次也不删），而它存的是**原文明文**，磁盘只增不减。
                 es.prune_mappings();

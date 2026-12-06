@@ -472,6 +472,38 @@ const KNOWN_PUBLIC_DNS: &[&str] = &[
     "208.67.220.220",
 ];
 
+/// 四段 + 每段 0–255 的基础校验（对私网规则用；公网规则由 `ip_public_ok` 内部完成）。
+pub fn ipv4_parts_ok(orig: &str) -> bool {
+    ipv4_parts(orig).is_some()
+}
+
+/// 按 /24 假设过滤「网络号 / 广播地址」：末段 0 或 255 不视为主机地址。
+///
+/// ⚠️ 这**不是**主机有效性校验：在 /23 及更大的子网里，末段 0/255 完全可能是
+/// 合法主机。本函数只用于减少技术文档里的噪声，因此：
+/// - 后接**合法 CIDR 前缀**（`/0`–`/32`）时一律放行 —— 网段信息同样属于内网拓扑，
+///   仍然应该脱敏；
+/// - 是否启用由配置 `mask.ipv4_skip_net_broadcast` 决定（默认开）。
+pub fn ipv4_net_broadcast_ok(orig: &str, rest: &str, skip: bool) -> bool {
+    if !skip {
+        return true;
+    }
+    if let Some(prefix) = rest.strip_prefix('/') {
+        let digits: String = prefix.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            if let Ok(n) = digits.parse::<u32>() {
+                if n <= 32 {
+                    return true;
+                }
+            }
+        }
+    }
+    let Some(p) = ipv4_parts(orig) else {
+        return false;
+    };
+    p[0] != 0 && p[0] != 255 && p[3] != 0 && p[3] != 255
+}
+
 fn ipv4_parts(orig: &str) -> Option<[u32; 4]> {
     let parts: Vec<&str> = orig.split('.').collect();
     if parts.len() != 4 {
@@ -1184,5 +1216,32 @@ mod tests {
         assert!(!pv2.contains("ServerPass"));
         assert!(plain_preview("13812345678").starts_with("1"));
         assert!(!plain_preview("13812345678").contains("13812345678"));
+    }
+
+    /// /24 假设过滤：末段 0/255、首段 0/255 不算主机；CIDR 一律放行。
+    #[test]
+    fn ipv4_net_broadcast_filter() {
+        // 关闭：一律放行（保持既有覆盖）
+        assert!(ipv4_net_broadcast_ok("10.0.0.255", "", false));
+        assert!(ipv4_net_broadcast_ok("123.57.89.0", "", false));
+        // 打开：末段 0/255 拒绝
+        assert!(!ipv4_net_broadcast_ok("10.0.0.0", "", true));
+        assert!(!ipv4_net_broadcast_ok("10.0.0.255", "", true));
+        assert!(!ipv4_net_broadcast_ok("123.57.89.0", "", true));
+        // 首段 0/255 拒绝
+        assert!(!ipv4_net_broadcast_ok("0.1.2.3", "", true));
+        assert!(!ipv4_net_broadcast_ok("255.1.2.3", "", true));
+        // 中间段不受影响
+        assert!(ipv4_net_broadcast_ok("1.2.0.4", "", true));
+        assert!(ipv4_net_broadcast_ok("1.2.255.4", "", true));
+        assert!(ipv4_net_broadcast_ok("10.1.2.3", "", true));
+        // 显式 CIDR 例外：仍然脱敏
+        assert!(ipv4_net_broadcast_ok("10.0.0.0", "/8", true));
+        assert!(ipv4_net_broadcast_ok("192.168.0.0", "/16", true));
+        assert!(ipv4_net_broadcast_ok("123.57.89.0", "/24", true));
+        // 非法 CIDR 不作例外
+        assert!(!ipv4_net_broadcast_ok("10.0.0.0", "/99", true));
+        assert!(!ipv4_net_broadcast_ok("10.0.0.0", "/abc", true));
+        assert!(!ipv4_net_broadcast_ok("10.0.0.0", "/", true));
     }
 }

@@ -1159,6 +1159,7 @@ async fn forward_inner(
                         req_dialog: sess.req_dialog.clone(),
                         resp_dialog: String::new(), // 流式由响应侧回填
                         keep_plaintext,
+                        ipv4_skip_net_broadcast: cfg_meta.mask.ipv4_skip_net_broadcast,
                         secret_prefixes: cfg_meta.mask.secret_prefixes.clone(),
                         trace_max_bytes,
                         trace_keep,

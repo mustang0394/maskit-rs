@@ -233,6 +233,12 @@ pub struct LogsQuery {
     /// 全文搜索（路径 / 模型 / 原因 / 原文 / 占位符）
     #[serde(default)]
     pub q: Option<String>,
+    /// keyset 游标：只取比它更旧的 DB 行（rowid，不是 payload id）。
+    #[serde(default)]
+    pub before_id: Option<u64>,
+    /// 客户端持有的表「代」；与当前不一致说明期间发生过 clear，游标已失效。
+    #[serde(default)]
+    pub gen: Option<u64>,
 }
 
 fn default_limit() -> usize {
@@ -245,31 +251,68 @@ pub async fn get_logs(State(state): State<SharedState>, Query(q): Query<LogsQuer
     let search = q.q.as_deref();
     match &state.event_store {
         Some(es) => {
+            // generation 与取页必须在**同一连接、同一读事务**里完成：分两次读时，
+            // clear 若恰好插在中间，校验会通过（旧代）而取页已落到新代数据上。
+            let (events, db_total, db_has_more, last_rowid, generation) = es
+                .fetch_event_summaries_with_generation(limit, q.offset, etype, search, q.before_id);
+            // 游标代不匹配：期间发生过 clear（rowid 已从 1 重来），旧游标会指到新数据。
+            // 直接回空页 + mismatch 标记，让前端回首页重来，而不是悄悄跳行。
+            if let Some(g) = q.gen {
+                if g != generation {
+                    return json_response(
+                        StatusCode::OK,
+                        &json!({
+                            "events": [],
+                            "pending": [],
+                            "total": Value::Null,
+                            "total_exact": false,
+                            "has_more": false,
+                            "next_before_id": Value::Null,
+                            "generation": generation,
+                            "generation_mismatch": true,
+                            "offset": 0,
+                            "limit": limit
+                        }),
+                    );
+                }
+            }
             // 列表只取摘要（SQL 层投影），不把整条 payload 读进内存：
             // 单条 payload 含 dialog/masked_dialog（各 8000 字符）、请求头（16KiB）、
             // 命中明细（30 条原文），一页 100 条能到数 MB —— 这是「浏览器卡」的根因。
-            let (mut events, db_total) = es.fetch_event_summaries(limit, q.offset, etype, search);
             // 写线程是异步的（最多 ≤500ms 入队延迟），刚发生的请求可能还没落库。
-            // 首页把内存 ring 里**比库里最新 id 更新**的事件补到最前，
-            // 既保证「刚发的请求立刻可见」，又不会把旧事件重复前置。
-            let mut total = db_total;
-            if q.offset == 0 {
+            // 内存 ring 里**比库里最新 id 更新**的事件作为**独立 overlay** 返回：
+            // 不占 DB 页额度、不参与 total、更不参与游标 —— 否则 pending 占满一页时
+            // 游标会指向被挤掉的 DB 行，翻页直接丢数据。
+            let pending: Vec<_> = if q.before_id.is_none() && q.offset == 0 {
                 let max_db_id = events.first().map(|e| e.id).unwrap_or(0);
-                let fresh: Vec<_> = state
+                state
                     .bus
                     .recent_filtered(limit, etype, search)
                     .into_iter()
                     .filter(|e| e.id > max_db_id)
                     .map(|e| crate::store::events::EventSummary::from_event(&e))
-                    .collect();
-                total += fresh.len();
-                if !fresh.is_empty() {
-                    events = fresh.into_iter().chain(events).take(limit).collect();
-                }
-            }
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            // 游标取**本页最后一条 SQL 行**的 rowid（即使该行解码失败也要跨过它）；
+            // pending 不参与游标。
+            let next_before_id = last_rowid;
             json_response(
                 StatusCode::OK,
-                &json!({ "events": events, "total": total, "offset": q.offset, "limit": limit }),
+                &json!({
+                    "events": events,
+                    "pending": pending,
+                    "total": db_total,
+                    // false 表示有内容筛选、未做精确 COUNT：前端按「至少 N 条」展示。
+                    "total_exact": db_total.is_some(),
+                    "has_more": db_has_more,
+                    "next_before_id": next_before_id,
+                    "generation": generation,
+                    "generation_mismatch": false,
+                    "offset": q.offset,
+                    "limit": limit
+                }),
             )
         }
         None => {
@@ -281,7 +324,18 @@ pub async fn get_logs(State(state): State<SharedState>, Query(q): Query<LogsQuer
                 .collect();
             json_response(
                 StatusCode::OK,
-                &json!({ "events": events, "total": events.len(), "offset": 0, "limit": limit }),
+                &json!({
+                    "events": events,
+                    "pending": [],
+                    "total": events.len(),
+                    "total_exact": true,
+                    "has_more": false,
+                    "next_before_id": Value::Null,
+                    "generation": 0,
+                    "generation_mismatch": false,
+                    "offset": 0,
+                    "limit": limit
+                }),
             )
         }
     }
@@ -766,14 +820,15 @@ pub async fn export_logs(State(state): State<SharedState>, Query(q): Query<LogsQ
     const EXPORT_MAX_BYTES: usize = 32 * 1024 * 1024;
     let etype = q.event_type.as_deref();
     let search = q.q.as_deref();
-    let (events, total) = match &state.event_store {
+    let (events, total, more_in_db) = match &state.event_store {
         Some(es) => es.fetch_events_page(EXPORT_MAX, 0, etype, search),
         None => {
             let rows = state.bus.recent_filtered(EXPORT_MAX, etype, search);
             let n = rows.len();
-            (rows, n)
+            (rows, Some(n), false)
         }
     };
+    let _ = &events;
     let mut arr: Vec<u8> = Vec::new();
     arr.push(b'[');
     let mut used = 0usize;
@@ -815,9 +870,14 @@ pub async fn export_logs(State(state): State<SharedState>, Query(q): Query<LogsQ
     // 截断 = 命中条数上限（total 比取到的多），或命中字节预算。
     // 注意不能写成 `total > events.len()`：那是拿「筛掉坏行后的实际行数」去比，
     // 库里只要有一条坏 payload 就会恒为真，误报「已截断」。
-    let truncated = budget_hit || total > EXPORT_MAX;
+    // 截断判定用**SQL 原始行数**（more_in_db），不能按解码成功数反推：
+    // 前段有不可解码行时，取到 4999 条不代表后面没有更多。
+    let truncated = budget_hit || more_in_db || matches!(total, Some(t) if t > EXPORT_MAX);
+    let total_json = total
+        .map(|t| t.to_string())
+        .unwrap_or_else(|| "null".to_string());
     let head = format!(
-        "{{\"ok\":true,\"masked_export\":true,\"total\":{total},\"truncated\":{truncated},\"events\":"
+        "{{\"ok\":true,\"masked_export\":true,\"total\":{total_json},\"truncated\":{truncated},\"events\":"
     );
     let mut body = Vec::with_capacity(head.len() + arr.len() + 1);
     body.extend_from_slice(head.as_bytes());

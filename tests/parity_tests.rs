@@ -783,3 +783,412 @@ fn recent_cache_evicts_oldest_beyond_10000() {
     assert!(n <= 10_000, "内存表应回落到容量上限内，实际 {n}");
     assert!(n > 9_000, "不应过度淘汰，实际 {n}");
 }
+
+// ===========================================================================
+// 自定义词「启用」开关：re: 正则词 / 空 label / 禁用长词遮挡
+//
+// 三个缺陷都是实测复现的：
+//   1) re: 正则词走 2b 通道，那里从来没有判过 word_enabled；
+//   2) 空 label 词：前端按 (label || 'TERM') 写开关表，引擎按真实 label "" 查，
+//      键对不上；
+//   3) AhoCorasick 的 LeftmostLongest 先消费禁用长词，continue 后无法回退匹配
+//      同位置的启用短词 —— 禁用 FooBar 会让 Foo 在 "FooBar" 里彻底失效。
+// 修法是「构建期过滤」：禁用词不进 words，所有派生结构同源。
+// ===========================================================================
+
+/// 构造带开关表的配置并构建引擎。
+///
+/// **必须先 normalized()**：空串开关键要靠它折成 TERM
+/// （config::canonicalize_sensitive_switch_keys），否则旧空键用例测的是
+/// 未规范化路径，与生产不一致。
+fn parts_with(
+    words: &[(&str, &str)],
+    disabled_labels: &[&str],
+    disabled_words: &[(&str, &[&str])],
+) -> (Config, SessionStore, CustomWords) {
+    let mut cfg = Config::default();
+    for k in maskit_rs::config::ALL_BUILTIN_RULES {
+        cfg.mask.builtin_rules.insert(k.to_string(), true);
+    }
+    for (w, l) in words {
+        cfg.mask.custom_words.insert(w.to_string(), l.to_string());
+    }
+    cfg.mask.sensitive_disabled = disabled_labels.iter().map(|s| s.to_string()).collect();
+    cfg.mask.sensitive_word_disabled = disabled_words
+        .iter()
+        .map(|(l, ws)| {
+            (
+                l.to_string(),
+                ws.iter().map(|w| w.to_string()).collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    let cfg = cfg.normalized();
+    let store = SessionStore::new();
+    store.new_session("t");
+    let custom = CustomWords::build(&cfg);
+    (cfg, store, custom)
+}
+
+fn mask_parts(parts: &(Config, SessionStore, CustomWords), text: &str) -> String {
+    MaskCtx::new(&parts.0, &parts.1, "t".into(), &parts.2).mask(text)
+}
+
+#[test]
+fn disabled_regex_word_linear_and_fancy() {
+    // linear：ZX\d{3}；fancy：后行断言（regex crate 不支持 → 自动回退 fancy-regex）
+    let words = [
+        ("re:ZX\\d{3}", "RX"),
+        ("re:(?<=ID-)\\d{3}", "RX"),
+        ("张三", "RX"),
+    ];
+    let all_on = parts_with(&words, &[], &[]);
+    let m = mask_parts(&all_on, "编号 ZX123 与 ID-456 与 张三");
+    assert!(!m.contains("ZX123"), "启用时 linear 正则词应命中: {m}");
+    assert!(!m.contains("456"), "启用时 fancy 正则词应命中: {m}");
+    assert!(!m.contains("张三"), "同组普通词应命中: {m}");
+
+    // 只禁用 linear 那个：另一个 re: 词与普通词必须照常替换
+    let linear_off = parts_with(&words, &[], &[("RX", &["re:ZX\\d{3}"])]);
+    let m2 = mask_parts(&linear_off, "编号 ZX123 与 ID-456 与 张三");
+    assert!(m2.contains("ZX123"), "被禁用的 linear 正则词不应替换: {m2}");
+    assert!(!m2.contains("456"), "同组 fancy 正则词应照常替换: {m2}");
+    assert!(!m2.contains("张三"), "同组普通词应照常替换: {m2}");
+
+    // 只禁用 fancy 那个
+    let fancy_off = parts_with(&words, &[], &[("RX", &["re:(?<=ID-)\\d{3}"])]);
+    let m3 = mask_parts(&fancy_off, "编号 ZX123 与 ID-456");
+    assert!(!m3.contains("ZX123"), "linear 词应照常替换: {m3}");
+    assert!(m3.contains("456"), "被禁用的 fancy 正则词不应替换: {m3}");
+}
+
+#[test]
+fn empty_label_toggle_preserves_raw_metadata() {
+    let words = [("空标签词", "")];
+    let on = parts_with(&words, &[], &[]);
+
+    // ① 引擎词表里的 label 必须仍是空串 —— build 不得把 raw label 改写成 TERM。
+    //    只断言输入 Config 不够：build 只读 Config，真被改写了输入也看不出来。
+    assert!(
+        on.2.words
+            .iter()
+            .any(|(w, l)| w == "空标签词" && l.is_empty()),
+        "CustomWords.words 必须保留 raw label 空串: {:?}",
+        on.2.words
+    );
+
+    // ② 播种后的 custom_rev.label 同样必须是空串（审计 / 还原分类依赖它）
+    on.2.register_words(&on.1);
+    let tok =
+        on.1.custom_fwd
+            .get("空标签词")
+            .map(|v| v.clone())
+            .expect("应已播种");
+    assert_eq!(
+        on.1.custom_rev.get(&tok).map(|r| r.label.clone()),
+        Some(String::new()),
+        "custom_rev.label 必须是空串"
+    );
+
+    // ③ mask 之后原 sid 的 session.labels 也必须保持空串
+    let masked = mask_parts(&on, "这里是空标签词");
+    assert!(!masked.contains("空标签词"), "启用时应替换: {masked}");
+    assert!(
+        masked.contains("{{TERM_"),
+        "占位符前缀仍按 safe_label 空串 = TERM: {masked}"
+    );
+    assert_eq!(
+        on.1.get("t")
+            .and_then(|s| s.labels.get("空标签词").cloned()),
+        Some(String::new()),
+        "session.labels 必须保持空串"
+    );
+
+    // ④ 前端对空 label 写的是 TERM 键：取消勾选必须真的禁用
+    let off = parts_with(&words, &[], &[("TERM", &["空标签词"])]);
+    let m2 = mask_parts(&off, "这里是空标签词");
+    assert!(
+        m2.contains("空标签词"),
+        "空 label 词写 TERM 键后应被禁用: {m2}"
+    );
+}
+
+#[test]
+fn empty_label_legacy_disable_keys_still_apply() {
+    // 旧配置：空串开关键（修复前唯一可能生效的写法）
+    let mut cfg = Config::default();
+    cfg.mask.custom_words.insert("空标签词".into(), "".into());
+    cfg.mask.sensitive_word_disabled = std::collections::BTreeMap::from([(
+        "".to_string(),
+        vec!["空标签词".to_string(), "".to_string()],
+    )]);
+    cfg.mask.sensitive_disabled = vec!["".into()];
+    let n = cfg.normalized();
+    assert_eq!(n.mask.sensitive_disabled, vec!["TERM".to_string()]);
+    assert_eq!(
+        n.mask.sensitive_word_disabled.get("TERM"),
+        Some(&vec!["空标签词".to_string()]),
+        "空键内容应并入 TERM，空词应丢弃"
+    );
+    assert!(
+        !n.mask.sensitive_word_disabled.contains_key(""),
+        "空键必须消失"
+    );
+    // 幂等
+    let n2 = n.normalized();
+    assert_eq!(n2.mask.sensitive_disabled, n.mask.sensitive_disabled);
+    assert_eq!(
+        n2.mask.sensitive_word_disabled,
+        n.mask.sensitive_word_disabled
+    );
+
+    // 迁移后旧配置仍然禁用该词（不能因为键被改写而「重新启用」）
+    let store = SessionStore::new();
+    store.new_session("t");
+    let custom = CustomWords::build(&n);
+    assert!(
+        MaskCtx::new(&n, &store, "t".into(), &custom)
+            .mask("空标签词")
+            .contains("空标签词"),
+        "旧空键迁移后必须仍然禁用"
+    );
+
+    // 重新启用（清 TERM）后能恢复 —— 这正是修复前做不到的「可往返」
+    let mut re = n.clone();
+    re.mask.sensitive_disabled.clear();
+    re.mask.sensitive_word_disabled.clear();
+    let custom2 = CustomWords::build(&re);
+    assert!(
+        !MaskCtx::new(&re, &store, "t".into(), &custom2)
+            .mask("空标签词")
+            .contains("空标签词"),
+        "解除禁用后应恢复替换"
+    );
+}
+
+#[test]
+fn disabled_long_word_does_not_shadow_enabled_short_word() {
+    let words = [("FooBar", "LONG"), ("Foo", "SHORT")];
+    let parts = parts_with(&words, &[], &[("LONG", &["FooBar"])]);
+    let m = mask_parts(&parts, "FooBar");
+    assert!(m.contains("Bar"), "禁用长词不应吞掉启用短词的命中: {m}");
+    assert!(!m.contains("Foo"), "Foo 应被替换: {m}");
+}
+
+#[test]
+fn disabled_case_variant_does_not_shadow_enabled_variant() {
+    let words = [("FooBar", "LONG"), ("Foo", "SHORT")];
+    let parts = parts_with(&words, &[], &[("LONG", &["FooBar"])]);
+    let m = mask_parts(&parts, "foobar");
+    assert!(m.contains("bar"), "大小写等价时也不得遮挡: {m}");
+    assert!(!m.contains("foo"), "Foo 应大小写不敏感命中: {m}");
+}
+
+#[test]
+fn custom_regexes_ignore_sensitive_word_and_group_disable() {
+    // 配置级正则没有独立开关：词级/整组禁用不得误伤它。
+    // 关键：label 必须与禁用表**真实碰撞**，否则错误实现也能通过 ——
+    // safe_label("工号") 会变成 TERM，用中文名根本测不出误伤。
+    fn base() -> Config {
+        let mut c = Config::default();
+        for k in maskit_rs::config::ALL_BUILTIN_RULES {
+            c.mask.builtin_rules.insert(k.to_string(), true);
+        }
+        c
+    }
+    let store = SessionStore::new();
+    store.new_session("t");
+
+    // A) 组级：配置正则 name = "RX"，整组禁用 "RX"
+    let mut a = base();
+    a.mask.custom_regexes.push(maskit_rs::config::CustomRegex {
+        name: "RX".into(),
+        pattern: "ZX\\d{3}".into(),
+    });
+    a.mask.sensitive_disabled = vec!["RX".into()];
+    let a = a.normalized();
+    let ca = CustomWords::build(&a);
+    let ma = MaskCtx::new(&a, &store, "t".into(), &ca).mask("编号 ZX123");
+    assert!(!ma.contains("ZX123"), "组级禁用不得误伤配置正则: {ma}");
+
+    // B) 词级：自定义词 "RX"(label RX) 被禁用，配置正则 name 也叫 RX，
+    //    二者 raw 都是 "RX" —— 来源隔离必须让正则继续生效。
+    let mut b = base();
+    b.mask
+        .custom_words
+        .insert("RX".to_string(), "RX".to_string());
+    b.mask.custom_regexes.push(maskit_rs::config::CustomRegex {
+        name: "RX".into(),
+        pattern: "ZX\\d{3}".into(),
+    });
+    b.mask.sensitive_word_disabled =
+        std::collections::BTreeMap::from([("RX".to_string(), vec!["RX".to_string()])]);
+    let b = b.normalized();
+    let cb = CustomWords::build(&b);
+    let mb = MaskCtx::new(&b, &store, "t".into(), &cb).mask("RX 与 ZX123");
+    // 注意不能断言 contains("RX")：占位符本身形如 {{RX_xxx}}，必然含 RX。
+    assert!(mb.contains("RX 与"), "被禁用的自定义词不应替换: {mb}");
+    assert!(!mb.contains("ZX123"), "同名的配置正则必须继续生效: {mb}");
+
+    // C) re: 自定义词被禁用，同 pattern 的配置正则仍应生效
+    let mut c = base();
+    c.mask
+        .custom_words
+        .insert("re:ZX\\d{3}".to_string(), "RX".to_string());
+    c.mask.custom_regexes.push(maskit_rs::config::CustomRegex {
+        name: "RX".into(),
+        pattern: "ZX\\d{3}".into(),
+    });
+    c.mask.sensitive_word_disabled =
+        std::collections::BTreeMap::from([("RX".to_string(), vec!["re:ZX\\d{3}".to_string()])]);
+    let c = c.normalized();
+    let cc = CustomWords::build(&c);
+    let mc = MaskCtx::new(&c, &store, "t".into(), &cc).mask("编号 ZX123");
+    assert!(
+        !mc.contains("ZX123"),
+        "re: 词禁用不得连带禁掉配置正则: {mc}"
+    );
+}
+
+#[test]
+fn disable_keeps_restorable_on_same_sid() {
+    let words = [("张三", "人名")];
+    let (cfg, store, custom) = parts_with(&words, &[], &[]);
+    custom.register_words(&store);
+    let masked = MaskCtx::new(&cfg, &store, "t".into(), &custom).mask("联系人张三");
+    assert!(!masked.contains("张三"));
+
+    // 禁用后重建并重新播种：该词的 custom 永久映射会被清掉
+    let (_, _, custom2) = parts_with(&words, &[], &[("人名", &["张三"])]);
+    custom2.register_words(&store);
+    assert!(
+        store.custom_fwd.get("张三").is_none(),
+        "禁用词的 custom 永久映射应被清除"
+    );
+
+    let mut st = RestoreStats::default();
+    let back = restore_final(&masked, "t", false, &store, &mut st);
+    assert!(
+        back.contains("张三"),
+        "原 sid 的 session.rev 仍在，应能还原: {back}"
+    );
+}
+
+#[test]
+fn disable_keeps_restorable_with_recent_or_db() {
+    let words = [("张三", "人名")];
+    let (cfg, store, custom) = parts_with(&words, &[], &[]);
+    let masked = MaskCtx::new(&cfg, &store, "t".into(), &custom).mask("联系人张三");
+    let (_, _, custom2) = parts_with(&words, &[], &[("人名", &["张三"])]);
+    custom2.register_words(&store);
+    // 换 sid：session.rev 查不到，靠全局 recent_rev 兜底
+    store.new_session("t2");
+    let mut st = RestoreStats::default();
+    let back = restore_final(&masked, "t2", false, &store, &mut st);
+    assert!(
+        back.contains("张三"),
+        "有效 recent 映射存在时应能还原: {back}"
+    );
+}
+
+#[test]
+fn disable_after_seed_only_then_new_sid_is_unresolved() {
+    // 只有 seed 建立的 custom 永久映射、没有 recent/DB 的场景
+    let words = [("张三", "人名")];
+    let (_, store, custom) = parts_with(&words, &[], &[]);
+    custom.register_words(&store);
+    let token = store
+        .custom_fwd
+        .get("张三")
+        .map(|v| v.clone())
+        .expect("应已播种");
+    let (_, _, custom2) = parts_with(&words, &[], &[("人名", &["张三"])]);
+    custom2.register_words(&store);
+    assert!(store.custom_fwd.get("张三").is_none());
+
+    store.new_session("t2");
+    let mut st = RestoreStats::default();
+    let back = restore_final(&token, "t2", false, &store, &mut st);
+    assert_eq!(back, token, "无任何可用映射时应保持占位符");
+    assert!(st.unresolved >= 1, "必须如实统计未还原");
+}
+
+#[test]
+fn disable_then_restart_without_persisted_mapping_is_unresolved() {
+    let words = [("张三", "人名")];
+    let (cfg, store, custom) = parts_with(&words, &[], &[]);
+    let masked = MaskCtx::new(&cfg, &store, "t".into(), &custom).mask("张三");
+    // 模拟重启：全新 store，无 custom / recent / DB
+    let fresh = SessionStore::new();
+    fresh.new_session("t");
+    let mut st = RestoreStats::default();
+    let back = restore_final(&masked, "t", false, &fresh, &mut st);
+    assert_eq!(back, masked, "重启后无持久化映射时应保持占位符");
+    assert!(st.unresolved >= 1);
+}
+
+#[test]
+fn re_enable_restores_matching_and_stable_token() {
+    let words = [("张三", "人名")];
+    let (_, store, custom) = parts_with(&words, &[], &[]);
+    custom.register_words(&store);
+    let first = store
+        .custom_fwd
+        .get("张三")
+        .map(|v| v.clone())
+        .expect("应已播种");
+
+    let (_, _, custom2) = parts_with(&words, &[], &[("人名", &["张三"])]);
+    custom2.register_words(&store);
+    assert!(store.custom_fwd.get("张三").is_none(), "禁用后映射应被清除");
+
+    let (cfg3, _, custom3) = parts_with(&words, &[], &[]);
+    custom3.register_words(&store);
+    let again = store
+        .custom_fwd
+        .get("张三")
+        .map(|v| v.clone())
+        .expect("重新启用后应重新播种");
+    assert_eq!(first, again, "占位符后缀必须稳定（确定性派生）");
+    let m = MaskCtx::new(&cfg3, &store, "t".into(), &custom3).mask("张三");
+    assert_eq!(m, again, "重新启用后应恢复替换");
+}
+
+#[test]
+fn all_custom_words_disabled_builds_valid_empty_indexes() {
+    let parts = parts_with(&[("甲", "G"), ("乙", "G")], &["G"], &[]);
+    assert!(parts.2.ac.is_none(), "全禁用时不应构建 AC");
+    assert!(parts.2.words.is_empty(), "词表应为空");
+    assert!(parts.2.regex_words.is_empty(), "正则词表应为空");
+    let m = mask_parts(&parts, "甲乙");
+    assert_eq!(m, "甲乙");
+}
+
+#[test]
+fn normalize_merges_empty_and_term_switch_keys() {
+    let mut c = Config::default();
+    c.mask.sensitive_disabled = vec!["".into(), "TERM".into(), "".into(), "地域".into()];
+    c.mask.sensitive_word_disabled = std::collections::BTreeMap::from([
+        ("".to_string(), vec!["a".to_string(), "".to_string()]),
+        ("TERM".to_string(), vec!["b".to_string(), "a".to_string()]),
+    ]);
+    let n = c.normalized();
+    assert_eq!(
+        n.mask.sensitive_disabled,
+        vec!["TERM".to_string(), "地域".to_string()],
+        "组级：空键折成 TERM，保序去重"
+    );
+    assert_eq!(
+        n.mask.sensitive_word_disabled.get("TERM"),
+        Some(&vec!["a".to_string(), "b".to_string()]),
+        "词级：空键并入 TERM，去重且顺序稳定"
+    );
+    assert!(!n.mask.sensitive_word_disabled.contains_key(""));
+    // 幂等
+    let n2 = n.normalized();
+    assert_eq!(n2.mask.sensitive_disabled, n.mask.sensitive_disabled);
+    assert_eq!(
+        n2.mask.sensitive_word_disabled,
+        n.mask.sensitive_word_disabled
+    );
+}

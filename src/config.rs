@@ -22,6 +22,8 @@ pub const CREDENTIAL_LABELS: &[&str] = &[
     "JWT",
     "CONNSTR",
     "PRIVATE_KEY",
+    // Telegram Bot Token 也是凭据：warn 会被拒绝、日志可走红线。
+    "TG_BOT_TOKEN",
 ];
 
 #[allow(dead_code)] // M3+ 使用
@@ -99,7 +101,7 @@ impl Default for UpstreamConfig {
     }
 }
 
-/// 21 类内置规则开关，对齐 Python `shield_defaults.DEFAULT_BUILTIN_RULES`。
+/// 24 类内置规则开关，对齐 Python `shield_defaults.DEFAULT_BUILTIN_RULES`。
 /// 默认开启 7 类核心：API_KEY/CARD/CONNSTR/EMAIL/IDCARD/LANDLINE/PHONE。
 pub fn default_builtin_rules() -> std::collections::BTreeMap<String, bool> {
     let on = [
@@ -113,6 +115,9 @@ pub fn default_builtin_rules() -> std::collections::BTreeMap<String, bool> {
         // SSH 公钥默认开：形态上以 `AAAA` 开头的 base64 blob + 类型串，
         // 还会回解 blob 核对内部类型，几乎不可能误报（与 API_KEY 同一类）。
         "SSH_PUBKEY",
+        // Telegram Bot Token：`<5-16 位数字>:<35 位 [A-Za-z0-9_-]>`，
+        // 右边界还能排掉最常见的 `id:<40 位 sha1>` 误报形态，默认开。
+        "TG_BOT_TOKEN",
     ];
     let off = [
         "ACCESS_KEY",
@@ -143,7 +148,7 @@ pub fn default_builtin_rules() -> std::collections::BTreeMap<String, bool> {
     m
 }
 
-/// 内置规则全集合（21 类）。用于校验 `builtin_rules` 的键。
+/// 内置规则全集合（24 类）。用于校验 `builtin_rules` 的键。
 pub const ALL_BUILTIN_RULES: &[&str] = &[
     "ACCESS_KEY",
     "API_KEY",
@@ -166,6 +171,8 @@ pub const ALL_BUILTIN_RULES: &[&str] = &[
     "PRIVATE_KEY",
     "SECRET",
     "SSH_PUBKEY",
+    // Telegram Bot Token：形态极强（数字:35 位 base64url），默认开。
+    "TG_BOT_TOKEN",
     "TOKEN",
     "USCC",
 ];
@@ -237,6 +244,13 @@ pub struct MaskConfig {
     pub enabled: bool,
     #[serde(default = "default_builtin_rules")]
     pub builtin_rules: std::collections::BTreeMap<String, bool>,
+    /// 按 /24 假设跳过 IPv4「网络号 / 广播地址」（末段 0/255）。
+    ///
+    /// 默认开：技术文档里的 `x.x.x.0` / `x.x.x.255` 通常不是主机地址。
+    /// 代价：/23 及更大子网里这类地址可能是合法主机，会被漏脱敏（少脱敏方向）。
+    /// 显式 CIDR（如 `10.0.0.0/8`）不受影响，仍然脱敏。
+    #[serde(default = "default_true")]
+    pub ipv4_skip_net_broadcast: bool,
     /// 自定义敏感词 {词: 分类}
     #[serde(default)]
     pub custom_words: std::collections::BTreeMap<String, String>,
@@ -381,6 +395,7 @@ impl Default for MaskConfig {
         Self {
             enabled: true,
             builtin_rules: default_builtin_rules(),
+            ipv4_skip_net_broadcast: true,
             custom_words: Default::default(),
             custom_word_groups: Default::default(),
             sensitive_disabled: Default::default(),
@@ -527,6 +542,12 @@ pub struct Config {
     pub stream_response: bool,
     #[serde(default = "default_retention")]
     pub log_retention_days: u32,
+    /// 日志条数上限：与 `log_retention_days` **双限**，任一达到即清理。
+    ///
+    /// 只按天保留时，窗口内的条数没有上限（实测 10 万条 ≈ 1.69 GB），
+    /// 突发流量能把磁盘打满。0 = 不限条数（不推荐）。
+    #[serde(default = "default_log_max_rows")]
+    pub log_max_rows: usize,
     /// 完整报文诊断环：保留最近 N 条请求的**完整**请求体/响应体（0 = 关闭）。
     ///
     /// 与 `events` 表里的 `dialog`（抽取后的对话文本、8000 字符截断）不同，
@@ -563,6 +584,11 @@ fn default_retention() -> u32 {
     7
 }
 
+/// 日志条数默认上限（与「7 天」同一量级：按每条约 16 KB 估算约 3 GB 上限）。
+fn default_log_max_rows() -> usize {
+    200_000
+}
+
 fn default_full_trace_count() -> usize {
     20
 }
@@ -587,6 +613,7 @@ impl Default for Config {
             response_scan: true,
             stream_response: true,
             log_retention_days: default_retention(),
+            log_max_rows: default_log_max_rows(),
             full_trace_count: default_full_trace_count(),
             full_trace_max_bytes: default_full_trace_max_bytes(),
             full_trace_total_bytes: default_full_trace_total_bytes(),
@@ -739,6 +766,10 @@ impl Config {
         if c.mask.max_body_bytes > 128 * 1024 * 1024 {
             c.mask.max_body_bytes = 128 * 1024 * 1024;
         }
+        // 日志条数上限：0 = 不限；非 0 时夹在 [1000, 500 万]，避免手滑写成 1 条把日志删光。
+        if c.log_max_rows != 0 {
+            c.log_max_rows = c.log_max_rows.clamp(1_000, 5_000_000);
+        }
         if c.mask.session_ttl == 0 {
             c.mask.session_ttl = 600;
         }
@@ -764,6 +795,8 @@ impl Config {
             }
             c.mask.rule_actions = actions;
         }
+        // 敏感词开关表：空 label 的开关键规范成 TERM（详见函数文档）。
+        canonicalize_sensitive_switch_keys(&mut c);
         // allow_values：trim + 小写去重 + 200 条/256 字符上限。
         {
             let mut seen = std::collections::HashSet::new();
@@ -814,6 +847,51 @@ impl Config {
         }
         c
     }
+}
+
+/// 把「空 label」的开关键规范成 `TERM`。
+///
+/// 为什么必须做：控制台用 `(label || 'TERM')` 作为分组身份（assets/app.js 的
+/// `wmodel`），空 label 的词在页面上就显示在 `TERM` 组里；而引擎按词表里的
+/// **真实 label**（空串）查开关表 —— 于是「取消勾选」写进 `TERM` 键、引擎查
+/// `""` 键，永远查不到，开关形同虚设（实测可复现）。
+///
+/// 语义迁移（**不是**「无行为差异」，CHANGELOG 需写明）：旧配置里的
+/// `sensitive_disabled: [""]` 原先只关「raw label 为空」的词，规范化后会连真实
+/// 名为 `TERM` 的分组一起关 —— 二者在页面上本就是同一个分组视图，因此这里按
+/// 「既有 UI 分组身份」统一控制。
+///
+/// 边界：只处理**精确空串**；非空 label 不 trim、不做 safe_label 归一；
+/// `custom_words` 里的 raw label 一律保持原样（审计标签 / 占位符 / `custom_rev.label`
+/// 都依赖它）。幂等。
+fn canonicalize_sensitive_switch_keys(c: &mut Config) {
+    // 组级："" → "TERM"，保序去重
+    let mut labels: Vec<String> = Vec::with_capacity(c.mask.sensitive_disabled.len());
+    for g in std::mem::take(&mut c.mask.sensitive_disabled) {
+        let key = if g.is_empty() { "TERM".to_string() } else { g };
+        if !labels.contains(&key) {
+            labels.push(key);
+        }
+    }
+    c.mask.sensitive_disabled = labels;
+
+    // 词级："" 键并入 "TERM"，保稳定顺序、去重、只丢精确空词
+    let mut merged: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for (label, words) in std::mem::take(&mut c.mask.sensitive_word_disabled) {
+        let key = if label.is_empty() {
+            "TERM".to_string()
+        } else {
+            label
+        };
+        let entry = merged.entry(key).or_default();
+        for w in words {
+            if !w.is_empty() && !entry.contains(&w) {
+                entry.push(w);
+            }
+        }
+    }
+    merged.retain(|_, v| !v.is_empty());
+    c.mask.sensitive_word_disabled = merged;
 }
 
 /// 老配置迁移（仅在启动加载时执行一次，不能在 `normalized()` 里做）：
