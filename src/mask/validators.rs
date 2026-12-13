@@ -355,7 +355,8 @@ pub fn email_ok(email_str: &str) -> bool {
 
 /// IBAN mod-97（对齐 `_iban_ok`）。
 pub fn iban_ok(iban: &str) -> bool {
-    let s = iban.trim();
+    // 只规范化校验值，替换和还原均使用原始分组及大小写。
+    let s = iban.trim().replace(' ', "").to_ascii_uppercase();
     if s.len() < 15 {
         return false;
     }
@@ -639,55 +640,9 @@ pub fn ssh_pubkey_ok(keytype: &str, orig: &str) -> bool {
     &bytes[4..4 + declared] == keytype.as_bytes()
 }
 
-/// 解析 IPv6 到 8 组 u16。支持 :: 压缩与 %zone 剥离；失败返回 None。
+/// 作用域由调用方剥离，标准库检查组数和压缩语法。
 fn parse_ipv6(s: &str) -> Option<[u16; 8]> {
-    let mut out = [0u16; 8];
-    let (head, tail) = match s.split_once("::") {
-        Some((h, t)) => (h, Some(t)),
-        None => (s, None),
-    };
-    let parse_group = |g: &str| -> Option<u16> {
-        if g.is_empty() || g.len() > 4 || !g.chars().all(|c| c.is_ascii_hexdigit()) {
-            return None;
-        }
-        u16::from_str_radix(g, 16).ok()
-    };
-    let head_groups: Vec<u16> = if head.is_empty() {
-        vec![]
-    } else {
-        head.split(':')
-            .map(parse_group)
-            .collect::<Option<Vec<_>>>()?
-    };
-    match tail {
-        None => {
-            if head_groups.len() != 8 {
-                return None;
-            }
-            for (i, g) in head_groups.iter().enumerate() {
-                out[i] = *g;
-            }
-        }
-        Some(t) => {
-            let tail_groups: Vec<u16> = if t.is_empty() {
-                vec![]
-            } else {
-                t.split(':').map(parse_group).collect::<Option<Vec<_>>>()?
-            };
-            let total = head_groups.len() + tail_groups.len();
-            if total > 8 {
-                return None;
-            }
-            for (i, g) in head_groups.iter().enumerate() {
-                out[i] = *g;
-            }
-            let base = 8 - tail_groups.len();
-            for (i, g) in tail_groups.iter().enumerate() {
-                out[base + i] = *g;
-            }
-        }
-    }
-    Some(out)
+    Some(s.parse::<std::net::Ipv6Addr>().ok()?.segments())
 }
 
 // ---------------------------------------------------------------------------

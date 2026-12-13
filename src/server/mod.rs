@@ -12,8 +12,10 @@ use crate::config::ConfigCenter;
 
 pub mod console_api;
 pub mod proxy;
+mod requests;
 pub mod response;
 pub mod static_ui;
+mod tracking;
 
 use crate::mask::engine::CustomWords;
 use crate::mask::session::SessionStore;
@@ -84,7 +86,10 @@ impl AppState {
             let e2 = es.clone();
             let e3 = es.clone();
             bus.set_hooks(
-                Arc::new(move |ev: &crate::store::events::Event| e1.enqueue(ev.clone())),
+                Arc::new(move |ev: &crate::store::events::Event| {
+                    e1.enqueue(ev.clone());
+                    tracking::record_event(ev);
+                }),
                 Arc::new(move |ev: &crate::store::events::AuditEvent| e2.enqueue_audit(ev.clone())),
             );
             // 完整报文诊断环：只有注入钩子后 `put_trace` 才会真正落库；
@@ -173,6 +178,9 @@ pub fn build_router(state: SharedState) -> Router {
         .route("/console/api/proxy/pause", post(console_api::pause))
         .route("/console/api/proxy/resume", post(console_api::resume))
         // 日志
+        .route("/console/api/requests", get(requests::list))
+        .route("/console/api/requests/detail", get(requests::detail))
+        .route("/console/api/requests/export", get(requests::export))
         .route("/console/api/logs", get(console_api::get_logs))
         .route("/console/api/logs/detail", get(console_api::get_log_detail))
         .route("/console/api/logs/clear", post(console_api::clear_logs))

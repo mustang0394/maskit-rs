@@ -8,13 +8,15 @@
 //! - 凭据红线：items 中凭据类原文不落库（只 digest+preview）
 //! - 保留期：log_retention_days 每日清理
 
+use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 
 use crate::store::events::{AuditEvent, Event, EventSummary};
 use crate::store::trace::{TraceBlob, TraceView};
+
+pub mod requests;
 
 /// 「事件 id」表达式：payload 里的全局事件 id 优先，缺失/坏 JSON 时回落表自增 rowid。
 ///
@@ -44,7 +46,7 @@ pub const BATCH_SIZE: usize = 100;
 
 /// 事件库写入器（专用线程 + 批量事务）。
 pub struct EventStore {
-    tx: SyncSender<StoreMsg>,
+    tx: Sender<StoreMsg>,
     path: PathBuf,
     /// 写线程启动前从库中计算出的下一事件 id。
     /// 进程重启后 EventBus 用它续号，避免与已落库事件 id 撞车。
@@ -67,6 +69,10 @@ pub struct WriterStats {
 }
 
 enum StoreMsg {
+    Request {
+        summary: Box<requests::RequestSummary>,
+        start: bool,
+    },
     Event(Box<Event>),
     Audit(Box<AuditEvent>),
     Prune {
@@ -97,8 +103,10 @@ impl EventStore {
         init_schema(&path)?;
         // 库内含明文凭据映射，仅属主可读写
         restrict_permissions(&path);
+        requests::recover(&open_read(&path)?)?;
         let initial_event_id = compute_next_event_id(&path);
-        let (tx, rx) = sync_channel::<StoreMsg>(EVENT_QUEUE_MAX);
+        // 主队列和原终态备用队列共用 FIFO，避免跨队列重排。
+        let (tx, rx) = bounded::<StoreMsg>(EVENT_QUEUE_MAX * 2);
         let stats = Arc::new(Mutex::new(WriterStats {
             alive: true,
             ..Default::default()
@@ -143,9 +151,18 @@ impl EventStore {
             .unwrap_or(false)
     }
 
+    // 常规消息在原容量处限流，余量供终态和控制消息使用。并发入队的硬上限由通道保证。
+    fn try_enqueue(&self, msg: StoreMsg) -> Result<(), ()> {
+        let terminal = matches!(&msg, StoreMsg::Request { summary, start: false } if summary.finished_at.is_some());
+        if !terminal && self.tx.len() >= EVENT_QUEUE_MAX {
+            return Err(());
+        }
+        self.tx.try_send(msg).map_err(|_| ())
+    }
+
     /// 入队事件（非阻塞；队列满则丢弃并计数 —— 绝不让日志拖慢代理）。
     pub fn enqueue(&self, ev: Event) {
-        match self.tx.try_send(StoreMsg::Event(Box::new(ev))) {
+        match self.try_enqueue(StoreMsg::Event(Box::new(ev))) {
             Ok(()) => {}
             Err(_) => {
                 if let Ok(mut s) = self.stats.lock() {
@@ -157,7 +174,7 @@ impl EventStore {
 
     /// 入队审计事件。
     pub fn enqueue_audit(&self, ev: AuditEvent) {
-        if self.tx.try_send(StoreMsg::Audit(Box::new(ev))).is_err() {
+        if self.try_enqueue(StoreMsg::Audit(Box::new(ev))).is_err() {
             if let Ok(mut s) = self.stats.lock() {
                 s.dropped += 1;
             }
@@ -169,7 +186,7 @@ impl EventStore {
     /// 丢的是**诊断信息**而不是代理主流程：队列满说明写线程跟不上，
     /// 此时宁可少几条完整报文，也不能让 `try_send` 失败波及正常事件落库。
     pub fn enqueue_trace(&self, t: TraceBlob) {
-        match self.tx.try_send(StoreMsg::Trace(Box::new(t))) {
+        match self.try_enqueue(StoreMsg::Trace(Box::new(t))) {
             Ok(()) => {}
             Err(_) => {
                 if let Ok(mut s) = self.stats.lock() {
@@ -186,7 +203,7 @@ impl EventStore {
 
     /// 同上，但可指定条数上限（测试用）。
     pub fn prune_with_cap(&self, retention_days: i64, max_rows: usize) {
-        let _ = self.tx.try_send(StoreMsg::Prune {
+        let _ = self.try_enqueue(StoreMsg::Prune {
             days: retention_days,
             max_rows,
         });
@@ -807,7 +824,7 @@ impl EventStore {
             return 0;
         }
         let n = batch.len();
-        if self.tx.try_send(StoreMsg::Mappings(batch)).is_err() {
+        if self.try_enqueue(StoreMsg::Mappings(batch)).is_err() {
             if let Ok(mut st) = self.stats.lock() {
                 st.dropped += n as u64;
             }
@@ -903,7 +920,7 @@ impl EventStore {
 
     /// 清理过期映射（非阻塞入队，由写线程执行 —— 避免两个连接争写锁）。
     pub fn prune_mappings(&self) -> usize {
-        if self.tx.try_send(StoreMsg::PruneMappings).is_ok() {
+        if self.try_enqueue(StoreMsg::PruneMappings).is_ok() {
             1
         } else {
             0
@@ -1197,7 +1214,7 @@ CREATE INDEX IF NOT EXISTS idx_trace_sid ON trace_blobs(sid);
             "事件 id 表达式索引构建耗时较长（大库仅首次启动慢一次）"
         );
     }
-    Ok(())
+    requests::schema(&conn)
 }
 
 fn today_str() -> String {
@@ -1299,8 +1316,8 @@ fn writer_loop(path: &Path, rx: Receiver<StoreMsg>, stats: Arc<Mutex<WriterStats
                 last_write = std::time::Instant::now();
             }
             Ok(m) => batch.push(m),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
                 flush_batch(&mut conn, &mut batch, &stats, path);
                 break;
             }
@@ -1362,6 +1379,12 @@ fn flush_batch(
         Ok(tx) => {
             for msg in msgs.iter() {
                 match msg {
+                    StoreMsg::Request { summary, start } => {
+                        match requests::write(&tx, summary, *start) {
+                            Ok(count) => written += count as u64,
+                            Err(_) => failed += 1,
+                        }
+                    }
                     StoreMsg::Event(ev) => {
                         if write_event(&tx, ev).is_ok() {
                             written += 1;
@@ -1414,9 +1437,24 @@ fn flush_batch(
                             let shard =
                                 prune_events_shard(&tx, cutoff, PRUNE_SHARD).unwrap_or_default();
                             let by_cap = enforce_row_cap(&tx, max_rows, PRUNE_SHARD).unwrap_or(0);
-                            written += (shard.events + shard.audit + shard.traces + by_cap) as u64;
+                            let requests_removed =
+                                match requests::prune(&tx, cutoff, max_rows, PRUNE_SHARD) {
+                                    Ok(n) => n,
+                                    Err(_) => {
+                                        failed += 1;
+                                        0
+                                    }
+                                };
+                            written += (shard.events
+                                + shard.audit
+                                + shard.traces
+                                + by_cap
+                                + requests_removed) as u64;
                             // 任一张表删满一个分片，都说明可能还有剩余，交给下一批继续。
-                            if shard.hit_limit(PRUNE_SHARD) || by_cap >= PRUNE_SHARD {
+                            if shard.hit_limit(PRUNE_SHARD)
+                                || by_cap >= PRUNE_SHARD
+                                || requests_removed >= PRUNE_SHARD
+                            {
                                 prune_again = Some((days, max_rows));
                             }
                         }
@@ -1425,6 +1463,7 @@ fn flush_batch(
                         let r = tx.execute_batch(
                             "SAVEPOINT clear_events; \
                              DELETE FROM events; DELETE FROM daily_words; \
+                             DELETE FROM request_summary; \
                              DELETE FROM trace_blobs; \
                              DELETE FROM sqlite_sequence WHERE name='events'; \
                              INSERT INTO meta(key,value) VALUES('events_generation','1') \
@@ -1462,21 +1501,28 @@ fn flush_batch(
                 .iter()
                 .filter_map(|m| match m {
                     StoreMsg::Event(ev) => Some(ev.id),
+                    StoreMsg::Request { summary, .. } => summary.event_ids.iter().max().copied(),
                     _ => None,
                 })
                 .max()
                 .unwrap_or(0);
             if max_batch_id > 0 {
                 let next = max_batch_id.saturating_add(1).to_string();
-                let _ = tx.execute(
-                    "INSERT INTO meta (key, value) VALUES ('next_event_id', ?1) \
+                if tx
+                    .execute(
+                        "INSERT INTO meta (key, value) VALUES ('next_event_id', ?1) \
                      ON CONFLICT(key) DO UPDATE SET value = \
                        CASE WHEN CAST(COALESCE(meta.value, '0') AS INTEGER) < CAST(?1 AS INTEGER) \
                             THEN ?1 ELSE meta.value END",
-                    params![next],
-                );
+                        params![next],
+                    )
+                    .is_err()
+                {
+                    // 缺少编号水位的批次不可提交，否则重启后可能串联事件。
+                    reconnect = true;
+                }
             }
-            if tx.commit().is_err() {
+            if !reconnect && tx.commit().is_err() {
                 reconnect = true;
             }
         }
@@ -1499,7 +1545,7 @@ fn flush_batch(
         *conn = Some(c);
     }
     // 无论 commit 成功与否都要回执：否则写线程故障时 sync() 会白等满 5s
-    let ok = !reconnect && !clear_failed;
+    let ok = !reconnect && !clear_failed && failed == 0;
     for reply in flush_replies {
         let _ = reply.send(ok);
     }

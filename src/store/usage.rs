@@ -119,9 +119,499 @@ fn collect(u: Option<&serde_json::Value>, out: &mut Usage) {
     }
 }
 
+/// 一次请求的累计用量。缺失、显式 0 和无效值分别处理。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct RequestUsage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    pub cache_miss_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub cache_hit_rate: Option<f64>,
+    pub invalid: bool,
+    /// 超过采集上限的帧可能带有更新的计数。
+    pub incomplete: bool,
+}
+
+impl RequestUsage {
+    /// 兼容原统计的 total-only 回退，不将它当成缓存率的分母。
+    pub fn legacy(&self) -> Usage {
+        let mut out = Usage {
+            prompt_tokens: self.input_tokens.unwrap_or_default(),
+            completion_tokens: self.output_tokens.unwrap_or_default(),
+        };
+        if self.input_tokens.is_none() && self.output_tokens.is_none() {
+            out.prompt_tokens = self.total_tokens.unwrap_or_default();
+        }
+        out
+    }
+}
+
+/// 单个事件内的字段别名必须相等。事件间后报的累计计数覆盖前值，包含 0。
+fn sample(fields: &[Option<&serde_json::Value>], dst: &mut Option<u64>, invalid: &mut bool) {
+    let mut next = None;
+    for value in fields.iter().flatten().filter(|v| !v.is_null()) {
+        match value.as_u64().filter(|&n| n <= i64::MAX as u64) {
+            Some(n) if next.is_none() || next == Some(n) => next = Some(n),
+            _ => *invalid = true,
+        }
+    }
+    if next.is_some() {
+        *dst = next;
+    }
+}
+
+#[derive(Default)]
+struct UsageSamples {
+    counts: RequestUsage,
+    // Messages 的 input_tokens 仅是普通输入，流末统一加上缓存，避免重复累计。
+    messages: bool,
+    infer_messages: bool,
+}
+
+impl UsageSamples {
+    fn record(&mut self, v: &serde_json::Value, on_frame: &mut impl FnMut(&serde_json::Value)) {
+        self.event(v);
+        on_frame(v);
+    }
+
+    fn new(protocol: &str) -> Self {
+        let messages = matches!(
+            protocol.trim().to_ascii_lowercase().as_str(),
+            "anthropic" | "messages" | "anthropic_messages" | "anthropic-messages" | "/v1/messages"
+        );
+        Self {
+            messages,
+            infer_messages: matches!(protocol.trim(), "" | "unknown"),
+            ..Self::default()
+        }
+    }
+
+    fn event(&mut self, data: &serde_json::Value) {
+        let Some(u) = [
+            data.get("usage"),
+            data.pointer("/message/usage"),
+            data.pointer("/response/usage"),
+            data.pointer("/meta/tokens"),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|v| v.as_object().is_some_and(|obj| !obj.is_empty())) else {
+            return;
+        };
+        // Chat 兼容层有时同时返回两套别名，prompt_tokens 已包含缓存。
+        if self.infer_messages {
+            if u.get("prompt_tokens").is_some() || u.get("input_tokens_details").is_some() {
+                self.infer_messages = false;
+                self.messages = false;
+            } else {
+                self.messages |= u.get("cache_read_input_tokens").is_some()
+                    || u.get("cache_creation_input_tokens").is_some();
+            }
+        }
+        let s = &mut self.counts;
+        sample(
+            &[u.get("input_tokens"), u.get("prompt_tokens")],
+            &mut s.input_tokens,
+            &mut s.invalid,
+        );
+        if s.incomplete {
+            if s.input_tokens.is_none() || s.invalid {
+                *s = RequestUsage {
+                    incomplete: true,
+                    ..Default::default()
+                };
+                return;
+            }
+            s.incomplete = false;
+        }
+        sample(
+            &[u.get("output_tokens"), u.get("completion_tokens")],
+            &mut s.output_tokens,
+            &mut s.invalid,
+        );
+        sample(
+            &[u.get("total_tokens")],
+            &mut s.total_tokens,
+            &mut s.invalid,
+        );
+        sample(
+            &[
+                u.get("prompt_cache_hit_tokens"),
+                u.pointer("/prompt_tokens_details/cached_tokens"),
+                u.pointer("/input_tokens_details/cached_tokens"),
+                u.get("cache_read_input_tokens"),
+            ],
+            &mut s.cache_read_tokens,
+            &mut s.invalid,
+        );
+        sample(
+            &[
+                u.get("cache_creation_input_tokens"),
+                u.pointer("/input_tokens_details/cache_write_tokens"),
+                u.pointer("/prompt_tokens_details/cache_write_tokens"),
+            ],
+            &mut s.cache_write_tokens,
+            &mut s.invalid,
+        );
+        sample(
+            &[u.get("prompt_cache_miss_tokens")],
+            &mut s.cache_miss_tokens,
+            &mut s.invalid,
+        );
+        sample(
+            &[
+                u.pointer("/completion_tokens_details/reasoning_tokens"),
+                u.pointer("/output_tokens_details/reasoning_tokens"),
+                u.get("reasoning_tokens"),
+            ],
+            &mut s.reasoning_tokens,
+            &mut s.invalid,
+        );
+    }
+
+    fn finish(self) -> RequestUsage {
+        let mut s = self.counts;
+        if s.incomplete {
+            return RequestUsage {
+                incomplete: true,
+                ..Default::default()
+            };
+        }
+        let add = |a: u64, b: u64| a.checked_add(b).filter(|&n| n <= i64::MAX as u64);
+        if self.messages {
+            if let Some(plain) = s.input_tokens {
+                s.input_tokens = add(plain, s.cache_read_tokens.unwrap_or_default())
+                    .and_then(|n| add(n, s.cache_write_tokens.unwrap_or_default()));
+                s.invalid |= s.input_tokens.is_none();
+            }
+        } else if let (Some(hit), Some(miss)) = (s.cache_read_tokens, s.cache_miss_tokens) {
+            let input = add(hit, miss);
+            s.invalid |= input.is_none() || (s.input_tokens.is_some() && input != s.input_tokens);
+            s.input_tokens = s.input_tokens.or(input);
+        }
+        if let (Some(input), Some(output)) = (s.input_tokens, s.output_tokens) {
+            let total = add(input, output);
+            s.invalid |= total.is_none() || (s.total_tokens.is_some() && total != s.total_tokens);
+            s.total_tokens = s.total_tokens.or(total);
+        }
+        if let Some(total) = s.total_tokens {
+            s.invalid |= s.input_tokens.is_some_and(|n| n > total)
+                || s.output_tokens.is_some_and(|n| n > total);
+        }
+        if let Some(output) = s.output_tokens {
+            s.invalid |= s.reasoning_tokens.is_some_and(|n| n > output);
+        }
+        if let Some(input) = s.input_tokens {
+            s.invalid |= s.cache_miss_tokens.is_some_and(|n| n > input)
+                || s.cache_write_tokens.is_some_and(|n| n > input);
+            if let Some(read) = s.cache_read_tokens {
+                let miss = input.checked_sub(read);
+                s.invalid |= miss.is_none()
+                    || s.cache_write_tokens
+                        .zip(miss)
+                        .is_some_and(|(write, remaining)| write > remaining)
+                    || (s.cache_miss_tokens.is_some() && miss != s.cache_miss_tokens);
+                s.cache_miss_tokens = s.cache_miss_tokens.or(miss);
+                if !s.invalid && input > 0 {
+                    s.cache_hit_rate = Some(read as f64 / input as f64);
+                }
+            }
+        }
+        s
+    }
+}
+
+/// 已解码的整包响应可复用已有 JSON，避免为计数复制或解析第二份正文。
+pub fn request_usage_from_value(v: &serde_json::Value, protocol: &str) -> RequestUsage {
+    let mut samples = UsageSamples::new(protocol);
+    samples.event(v);
+    samples.finish()
+}
+
+pub fn extract_request_usage(body: &str, protocol: &str) -> RequestUsage {
+    if let Ok(v) = serde_json::from_str(body) {
+        return request_usage_from_value(&v, protocol);
+    }
+    let mut collector = UsageCollector::new(protocol);
+    collector.push(body.as_bytes());
+    collector.finish()
+}
+
+/// 仅缓存当前行和当前多行 SSE，不随流长度增长。超长行丢至行尾，后续事件照常采集。
+const MAX_FRAME_BYTES: usize = 1024 * 1024;
+pub struct UsageCollector {
+    samples: UsageSamples,
+    line: Vec<u8>,
+    multiline: Vec<u8>,
+    skipping_line: bool,
+    skip_lf: bool,
+}
+
+impl UsageCollector {
+    pub fn new(protocol: &str) -> Self {
+        Self {
+            samples: UsageSamples::new(protocol),
+            line: Vec::new(),
+            multiline: Vec::new(),
+            skipping_line: false,
+            skip_lf: false,
+        }
+    }
+
+    pub fn push(&mut self, data: &[u8]) {
+        self.push_with(data, |_| {});
+    }
+
+    fn discard_oversized(&mut self) {
+        self.multiline.clear();
+        self.samples.counts = RequestUsage {
+            incomplete: true,
+            ..Default::default()
+        };
+    }
+
+    pub fn push_with(&mut self, data: &[u8], mut on_frame: impl FnMut(&serde_json::Value)) {
+        // 先按字节分行，待完整帧再解析，UTF-8 可跨任意网络分片。
+        for &b in data {
+            if self.skip_lf && b == b'\n' {
+                self.skip_lf = false;
+                continue;
+            }
+            self.skip_lf = b == b'\r';
+            if matches!(b, b'\n' | b'\r') {
+                self.end_line(&mut on_frame);
+            } else if !self.skipping_line {
+                if self.line.len() == MAX_FRAME_BYTES {
+                    self.skipping_line = true;
+                    self.line.clear();
+                    self.discard_oversized();
+                } else {
+                    self.line.push(b);
+                }
+            }
+        }
+    }
+
+    fn end_line(&mut self, on_frame: &mut impl FnMut(&serde_json::Value)) {
+        if self.skipping_line {
+            self.skipping_line = false;
+            return;
+        }
+        let line = self.line.trim_ascii();
+        if line.is_empty() {
+            self.end_event(on_frame);
+        } else if let Some(data) = line.strip_prefix(b"data:") {
+            let data = data.trim_ascii();
+            if !self.multiline.is_empty() {
+                if self.multiline.len() + 1 + data.len() <= MAX_FRAME_BYTES {
+                    self.multiline.push(b'\n');
+                    self.multiline.extend_from_slice(data);
+                } else {
+                    self.discard_oversized();
+                }
+            } else if !data.is_empty() && data != b"[DONE]" {
+                // 单行立即处理，兼容仅用单个换行分帧的中转。
+                match serde_json::from_slice(data) {
+                    Ok(v) => self.samples.record(&v, on_frame),
+                    Err(err) if err.is_eof() => self.multiline.extend_from_slice(data),
+                    Err(_) => {}
+                }
+            }
+        } else if line.starts_with(b"{") {
+            if let Ok(v) = serde_json::from_slice(line) {
+                self.samples.record(&v, on_frame);
+            }
+        }
+        self.line.clear();
+    }
+
+    fn end_event(&mut self, on_frame: &mut impl FnMut(&serde_json::Value)) {
+        if !self.multiline.is_empty() {
+            if let Ok(v) = serde_json::from_slice(&self.multiline) {
+                self.samples.record(&v, on_frame);
+            }
+            self.multiline.clear();
+        }
+    }
+
+    pub fn finish(self) -> RequestUsage {
+        self.finish_with(|_| {})
+    }
+
+    pub fn finish_with(mut self, mut on_frame: impl FnMut(&serde_json::Value)) -> RequestUsage {
+        self.end_line(&mut on_frame);
+        self.end_event(&mut on_frame);
+        self.samples.finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_cache_aliases_and_reasoning() {
+        let u = extract_request_usage(
+            r#"{"usage":{"prompt_tokens":100,"prompt_cache_hit_tokens":85,"prompt_cache_miss_tokens":15,"prompt_tokens_details":{"cached_tokens":85},"completion_tokens":14,"completion_tokens_details":{"reasoning_tokens":10}}}"#,
+            "chat_completions",
+        );
+        assert_eq!(u.cache_hit_rate, Some(0.85));
+        assert_eq!(u.cache_read_tokens, Some(85));
+        assert_eq!(u.cache_miss_tokens, Some(15));
+        assert_eq!(u.reasoning_tokens, Some(10));
+        assert_eq!(u.total_tokens, Some(114));
+        assert_eq!(u.legacy().total(), 114);
+        let u = extract_request_usage(
+            r#"{"usage":{"prompt_cache_hit_tokens":3,"prompt_cache_miss_tokens":1}}"#,
+            "deepseek",
+        );
+        assert_eq!(u.input_tokens, Some(4));
+        assert_eq!(u.cache_hit_rate, Some(0.75));
+    }
+
+    #[test]
+    fn compatible_usage_counts_cache_once() {
+        for protocol in ["chat_completions", "responses", "unknown"] {
+            let value = extract_request_usage(
+                r#"{"usage":{"prompt_tokens":100,"cache_read_input_tokens":80,"prompt_tokens_details":{"cached_tokens":80}}}"#,
+                protocol,
+            );
+            assert_eq!(value.cache_hit_rate, Some(0.8));
+        }
+        let bad = extract_request_usage(
+            r#"{"usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":80,"cache_write_tokens":30}}}"#,
+            "responses",
+        );
+        assert!(bad.invalid && bad.cache_hit_rate.is_none());
+    }
+
+    #[test]
+    fn responses_cache_write_is_already_in_input() {
+        let u = extract_request_usage(
+            r#"{"type":"response.completed","response":{"usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":80,"cache_write_tokens":10},"output_tokens":20,"output_tokens_details":{"reasoning_tokens":5},"total_tokens":120}}}"#,
+            "responses",
+        );
+        assert_eq!(u.cache_hit_rate, Some(0.8));
+        assert_eq!(u.cache_miss_tokens, Some(20));
+        assert_eq!(u.cache_write_tokens, Some(10));
+        assert_eq!(u.reasoning_tokens, Some(5));
+        assert_eq!(u.legacy().prompt_tokens, 100);
+    }
+
+    #[test]
+    fn messages_stream_every_byte_boundary() {
+        let body = concat!(
+            "event: message_start\r\n",
+            r#"data: {"message":{"usage":{"input_tokens":10,"cache_read_input_tokens":70,"cache_creation_input_tokens":20}}}"#,
+            "\r\n\r\n",
+            r#"data: {"delta":{"text":"合成测试"}}"#,
+            "\n\n",
+            r#"data: {"usage":{"output_tokens":12}}"#,
+            "\n",
+            r#"data: {"usage":{"output_tokens":15}}"#,
+            "\n\n",
+            "data: [DONE]\n\n",
+        );
+        let expected = extract_request_usage(body, "anthropic");
+        assert_eq!(expected.input_tokens, Some(100));
+        assert_eq!(expected.total_tokens, Some(115));
+        assert_eq!(expected.cache_miss_tokens, Some(30));
+        assert_eq!(expected.cache_hit_rate, Some(0.7));
+        for i in 0..=body.len() {
+            let mut c = UsageCollector::new("messages");
+            let mut frames = 0;
+            let (head, tail) = body.as_bytes().split_at(i);
+            c.push_with(head, |_| frames += 1);
+            c.push_with(tail, |_| frames += 1);
+            assert_eq!(c.finish_with(|_| frames += 1), expected, "split at {i}");
+            assert_eq!(frames, 4);
+        }
+    }
+
+    #[test]
+    fn ndjson_zero_is_explicit_and_last_line_can_lack_newline() {
+        let body = concat!(
+            r#"{"usage":{"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":7}}}"#,
+            "\r\n",
+            r#"{"usage":{"completion_tokens":2}}"#,
+            "\n",
+            r#"{"usage":{"prompt_tokens_details":{"cached_tokens":0}}}"#,
+        );
+        let mut c = UsageCollector::new("chat_completions");
+        for byte in body.as_bytes().chunks(1) {
+            c.push(byte);
+        }
+        let mut called = false;
+        let u = c.finish_with(|_| called = true);
+        assert!(called);
+        assert_eq!(u.cache_hit_rate, Some(0.0));
+        assert_eq!(u.cache_miss_tokens, Some(10));
+        assert_eq!(u.total_tokens, Some(12));
+    }
+
+    #[test]
+    fn missing_and_invalid_counters() {
+        for body in [
+            r#"{"usage":{"input_tokens":10}}"#,
+            r#"{"usage":{"prompt_tokens":0,"prompt_cache_hit_tokens":0}}"#,
+            r#"{"usage":null}"#,
+        ] {
+            let u = extract_request_usage(body, "unknown");
+            assert!(!u.invalid);
+            assert_eq!(u.cache_hit_rate, None);
+        }
+        let u = extract_request_usage(r#"{"usage":{"total_tokens":128}}"#, "unknown");
+        assert_eq!(u.input_tokens, None);
+        assert_eq!(u.legacy().prompt_tokens, 128);
+        for usage in [
+            r#"{"prompt_tokens":2,"prompt_cache_hit_tokens":3}"#,
+            r#"{"prompt_tokens":2,"prompt_cache_hit_tokens":1,"prompt_cache_miss_tokens":2}"#,
+            r#"{"prompt_tokens":2,"prompt_cache_hit_tokens":1,"prompt_tokens_details":{"cached_tokens":2}}"#,
+            r#"{"input_tokens":-1}"#,
+            r#"{"prompt_tokens":1.5}"#,
+            r#"{"prompt_tokens":"10"}"#,
+            r#"{"input_tokens":18446744073709551615}"#,
+            r#"{"input_tokens":9223372036854775807,"cache_read_input_tokens":1}"#,
+        ] {
+            let body = format!(r#"{{"usage":{usage}}}"#);
+            let u = extract_request_usage(&body, "unknown");
+            assert!(u.invalid, "{body}");
+            assert_eq!(u.cache_hit_rate, None);
+        }
+    }
+
+    #[test]
+    fn oversized_final_usage_does_not_report_stale_rate() {
+        let mut c = UsageCollector::new("responses");
+        c.push(
+            br#"data: {"usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":70}}}
+
+data: {"type":"response.completed","response":{"output":""#,
+        );
+        c.push(&vec![b'x'; MAX_FRAME_BYTES]);
+        c.push(
+            br#"","usage":{"input_tokens":200}}}
+
+"#,
+        );
+        c.push(b"data: {\"usage\":{\"input_tokens\":null}}\n\n");
+        let usage = c.finish();
+        assert!(usage.incomplete);
+        assert!(usage.input_tokens.is_none() && usage.cache_hit_rate.is_none());
+    }
+
+    #[test]
+    fn oversized_frame_does_not_block_multiline_sse() {
+        let mut c = UsageCollector::new("chat_completions");
+        c.push(&vec![b'x'; MAX_FRAME_BYTES + 64]);
+        assert!(c.line.len() <= MAX_FRAME_BYTES);
+        c.push(b"\n\ndata: {\r\ndata: \"usage\": {\"prompt_tokens\":4,\"prompt_cache_hit_tokens\":4}}\r\n\r\n");
+        assert_eq!(c.finish().cache_hit_rate, Some(1.0));
+    }
 
     #[test]
     fn openai_nonstream_usage() {

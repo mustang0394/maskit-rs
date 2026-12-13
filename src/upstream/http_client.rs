@@ -6,6 +6,7 @@ use http_body_util::BodyExt;
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 use hyper::Request;
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use std::time::Duration;
@@ -86,7 +87,7 @@ pub fn parse_target(target: &str) -> Result<TargetParts, String> {
 
 /// 上游客户端。整个进程一个实例（连接池内建）。
 pub struct UpstreamClient {
-    http: Client<hyper_util::client::legacy::connect::HttpConnector, http_body_util::Full<Bytes>>,
+    http: Client<HttpsConnector<HttpConnector>, http_body_util::Full<Bytes>>,
     pub target: TargetParts,
     pub extra_headers: Vec<(HeaderName, HeaderValue)>,
     connect_timeout: Duration,
@@ -109,15 +110,28 @@ impl UpstreamClient {
     }
 
     pub fn new(cfg: &crate::config::UpstreamConfig) -> Result<Self, String> {
+        Self::with_tls(cfg, HttpsConnectorBuilder::new().with_webpki_roots())
+    }
+
+    fn with_tls(
+        cfg: &crate::config::UpstreamConfig,
+        tls: HttpsConnectorBuilder<hyper_rustls::builderstates::WantsSchemes>,
+    ) -> Result<Self, String> {
         let target = parse_target(&cfg.target)?;
         let mut http_connector = HttpConnector::new();
+        // scheme 由外层 HTTPS 连接器校验，内层只负责建立 TCP 连接。
+        http_connector.enforce_http(false);
         http_connector
             .set_connect_timeout(Some(Duration::from_secs(cfg.connect_timeout_secs.max(1))));
         http_connector.set_nodelay(true);
+        let connector = tls
+            .https_or_http()
+            .enable_http1()
+            .wrap_connector(http_connector);
         let client: Client<_, http_body_util::Full<Bytes>> = Client::builder(TokioExecutor::new())
             .pool_idle_timeout(Duration::from_secs(90))
             .pool_timer(TokioTimer::new())
-            .build(http_connector);
+            .build(connector);
         let extra = {
             let mut v = Vec::new();
             for (k, val) in &cfg.extra_headers {
@@ -364,6 +378,124 @@ pub fn authority(host: &str, port: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn https_proxy_checks_certificates_and_serves_json_and_sse() {
+        use crate::config::ConfigCenter;
+        use crate::mask::session::SessionStore;
+        use crate::server::{build_router, AppState};
+        use crate::store::events::EventBus;
+        use axum::body::Body;
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_rustls::{rustls, TlsAcceptor};
+        use tower::ServiceExt;
+
+        for (name, trusted, stream) in [
+            ("127.0.0.1", true, false),
+            ("127.0.0.1", true, true),
+            ("127.0.0.1", false, false),
+            ("localhost", true, false),
+        ] {
+            let cert = rcgen::generate_simple_self_signed(vec![name.into()]).unwrap();
+            let der = cert.cert.der().clone();
+            // 测试端与 hyper-rustls 的 ring 构建选项保持一致。
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let server = rustls::ServerConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![der.clone()],
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der())
+                        .into(),
+                )
+                .unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let (center, _) = ConfigCenter::load_or_init(dir.path()).unwrap();
+            let mut cfg = center.get();
+            cfg.upstream.target = format!("https://{}", listener.local_addr().unwrap());
+            let client = if trusted {
+                let mut roots = rustls::RootCertStore::empty();
+                roots.add(der).unwrap();
+                let tls = rustls::ClientConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth();
+                UpstreamClient::with_tls(
+                    &cfg.upstream,
+                    HttpsConnectorBuilder::new().with_tls_config(tls),
+                )
+            } else {
+                UpstreamClient::new(&cfg.upstream)
+            }
+            .unwrap();
+            center.update(cfg);
+            let app = build_router(Arc::new(AppState::with_store(
+                center,
+                EventBus::new(),
+                Arc::new(client),
+                None,
+                Box::leak(Box::new(SessionStore::new())),
+            )));
+            let (ct, payload, tail) = if stream {
+                ("text/event-stream", "data: {}\n\n", "data: [DONE]\n\n")
+            } else {
+                ("application/json", r#"{"ok":true}"#, "")
+            };
+            let (received, first_event) = tokio::sync::oneshot::channel();
+            let valid = trusted && name == "127.0.0.1";
+            let peer = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let result = TlsAcceptor::from(Arc::new(server)).accept(socket).await;
+                if !valid {
+                    assert!(result.is_err());
+                    return;
+                }
+                let mut tls = result.unwrap();
+                let mut buf = [0; 4096];
+                assert!(tls.read(&mut buf).await.unwrap() > 0);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len() + tail.len()
+                );
+                tls.write_all(response.as_bytes()).await.unwrap();
+                if stream {
+                    tls.flush().await.unwrap();
+                    first_event.await.unwrap();
+                    tls.write_all(tail.as_bytes()).await.unwrap();
+                }
+                tls.shutdown().await.unwrap();
+            });
+            let body = serde_json::json!({
+                "messages": [{"role":"user","content":"hi"}], "stream":stream
+            });
+            let request = Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let response = app.oneshot(request).await.unwrap();
+                assert_eq!(response.status(), if valid { 200 } else { 502 });
+                if valid {
+                    let mut body = response.into_body();
+                    if stream {
+                        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+                        assert_eq!(first, payload);
+                        received.send(()).unwrap();
+                    }
+                    let bytes = axum::body::to_bytes(body, 4096).await.unwrap();
+                    assert_eq!(bytes, if stream { tail } else { payload });
+                }
+                peer.await.unwrap();
+            })
+            .await
+            .unwrap();
+        }
+    }
 
     #[test]
     fn parse_target_basic() {

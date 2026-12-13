@@ -1090,6 +1090,144 @@ async fn persisted_events_have_real_ids_and_masked_dialog() {
     assert!(hit3.is_empty(), "本次请求没有 RESTORE 事件");
 }
 
+/// 用独立本地上游验证事件、统计和请求编号之间的对应关系。
+async fn request_harness() -> Harness {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = axum::Router::new().fallback(|req: Request<Body>| async move {
+        use axum::response::IntoResponse;
+        if req.method() == "GET" { return "ok".into_response(); }
+        let body = axum::body::to_bytes(req.into_body(), 65536).await.unwrap();
+        let input:serde_json::Value=serde_json::from_slice(&body).unwrap();
+        if input["stream"]==true {
+            let event = concat!(
+                r#"data: {"choices":[{"delta":{"content":"stream reply"}}]}"#, "\n\n",
+                r#"data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":20,"prompt_cache_hit_tokens":80,"prompt_cache_miss_tokens":20}}"#, "\n\n",
+                "data: [DONE]\n\n"
+            );
+            return ([("content-type","text/event-stream")],event).into_response();
+        }
+        axum::Json(serde_json::json!({"choices":[{"message":{"content":"plain reply"}}],"usage":{"prompt_tokens":50,"completion_tokens":8,"prompt_tokens_details":{"cached_tokens":0}}})).into_response()
+    });
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let h = Harness::new();
+    let mut cfg = h.state.config.get();
+    cfg.upstream.target = format!("http://{addr}");
+    cfg.stream_response = true;
+    h.state.config.update(cfg);
+    h.state.rebuild_runtime();
+    h
+}
+
+#[tokio::test]
+async fn request_view_pairs_concurrent_calls_and_exports_metadata_only() {
+    let h = request_harness().await;
+    let path = "/v1/chat/completions";
+    let s = r#"{"model":"stream-demo","stream":true,"messages":[{"role":"user","content":"sample@example.org"}]}"#;
+    let j = r#"{"model":"plain-demo","messages":[{"role":"user","content":"sample@example.org"}]}"#;
+    let (a, b, c) = tokio::join!(
+        h.req("POST", path, false, Some(s)),
+        h.req("POST", path, false, Some(j)),
+        h.req("GET", "/v1/models", false, None)
+    );
+    for result in [a, b, c] {
+        assert_eq!(result.0, StatusCode::OK);
+    }
+    let store = h.state.event_store.as_ref().unwrap();
+    assert!(store.sync());
+    let (status, page) = h.json("GET", "/console/api/requests", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = page["requests"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(
+        rows.iter()
+            .map(|r| r["request_id"].as_str().unwrap())
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        3
+    );
+    assert!(!page.to_string().contains("sample@example.org"));
+    for row in rows {
+        assert_eq!(row["state"], "completed");
+        assert_eq!(row["http_status"], 200);
+        assert!(row["duration_ms"].is_number());
+        let url = format!(
+            "/console/api/requests/detail?id={}&gen={}",
+            row["id"], page["generation"]
+        );
+        let (status, d) = h.json("GET", &url, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let ev = d["events"].as_array().unwrap();
+        if row["method"] == "GET" {
+            assert_eq!(row["action"], "PASS");
+            assert!(row["usage"]["cache_hit_rate"].is_null());
+            assert_eq!(ev.len(), 1);
+            continue;
+        }
+        assert_eq!(ev.len(), 2);
+        assert_eq!(ev[0]["type"], "MASK");
+        assert_eq!(ev[1]["type"], "RESTORE");
+        assert_eq!(ev[0]["sid"], ev[1]["sid"]);
+        let stream = row["model"] == "stream-demo";
+        assert_eq!(row["stream"], stream);
+        assert_eq!(
+            row["usage"]["cache_hit_rate"],
+            if stream { 0.8 } else { 0.0 }
+        );
+        assert_eq!(row["usage"]["input_tokens"], if stream { 100 } else { 50 });
+        assert!(ev[1]["dialog"].as_str().unwrap().contains(if stream {
+            "stream reply"
+        } else {
+            "plain reply"
+        }));
+    }
+    let (_, export) = h
+        .json("GET", "/console/api/requests/export?cache=hit", None)
+        .await;
+    assert_eq!(export["count"], 1);
+    assert_eq!(export["requests"][0]["model"], "stream-demo");
+    for field in [
+        "dialog",
+        "sample@example.org",
+        "request_headers",
+        "stream reply",
+    ] {
+        assert!(!export.to_string().contains(field));
+    }
+    let (_, legacy) = h.json("GET", "/console/api/logs/export", None).await;
+    assert!(!legacy.to_string().contains("masked_dialog"));
+    store.clear_events().unwrap();
+    let url = format!(
+        "/console/api/requests/detail?id={}&gen={}",
+        rows[0]["id"], page["generation"]
+    );
+    assert_eq!(h.json("GET", &url, None).await.0, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn request_view_interrupted_before_first_poll_and_clear_during_stream() {
+    let h = request_harness().await;
+    let store = h.state.event_store.as_ref().unwrap();
+    for clear in [false, true] {
+        let req=Request::builder().method("POST").uri("/v1/chat/completions").header("content-type","application/json").body(Body::from(r#"{"model":"stream-demo","stream":true,"messages":[{"role":"user","content":"hello"}]}"#)).unwrap();
+        let response = build_router(h.state.clone()).oneshot(req).await.unwrap();
+        assert!(store.sync());
+        let (_, page) = h.json("GET", "/console/api/requests", None).await;
+        assert_eq!(page["requests"][0]["state"], "streaming");
+        if clear {
+            store.clear_events().unwrap();
+        }
+        drop(response);
+        assert!(store.sync());
+        let (_, page) = h.json("GET", "/console/api/requests", None).await;
+        if clear {
+            assert_eq!(page["requests"], serde_json::json!([]));
+        } else {
+            assert_eq!(page["requests"][0]["state"], "interrupted");
+        }
+    }
+}
+
 /// 完整报文改为**按需下载**：详情只回可用性标志，正文走 `/logs/trace/download`。
 ///
 /// 起因：详情曾把 4 侧报文（各上限 1MiB）内联返回，浏览器一次性把几 MB 文本

@@ -183,6 +183,21 @@ const auditPayload = {
   ],
 };
 
+const restoreEvent = {
+  id: 8, type: 'RESTORE', ts: 1760000003, masked_dialog: 'UPSTREAM {{EMAIL_qwrtzx}}',
+  dialog: 'CLIENT demo@example.org', restored: 1, items: [],
+};
+const requestSummary = {
+  id: 44, request_id: 'synthetic', started_at: 1760000000, finished_at: 1760000003,
+  method: 'POST', path: '/v1/messages', model: 'test-model', protocol: 'messages',
+  http_status: 200, state: 'completed', action: 'MASK', stream: true, mask_count: 2, restore_count: 1,
+  warning_count: 0, unresolved_count: 0, duration_ms: 3000, first_byte_ms: 45,
+  usage: { input_tokens: 10000, output_tokens: 1200, total_tokens: 11200, cache_read_tokens: 7000,
+    cache_write_tokens: 2000, cache_hit_rate: 0.7 },
+};
+let unavailable = false;
+let generationMismatch = false;
+
 const calls = [];
 async function fetchStub(url, opts) {
   calls.push(url);
@@ -192,9 +207,17 @@ async function fetchStub(url, opts) {
     body = { ok: true, port: 18701, bind: '127.0.0.1', upstream_target: 'http://127.0.0.1:9', paused: false, fail_closed: true, config_version: 3, counters: { requests: 12, masked: 5, restored: 4, blocked: 1, bypassed: 2, errors: 1 }, sessions: 1 };
   } else if (u.includes('/console/api/stats/today')) {
     body = { requests: 12, alerts: 1, tokens_total: 3456 };
+  } else if (u.includes('/console/api/requests/detail')) {
+    body = { request: requestSummary, events: [maskEvent, restoreEvent], trace_event_id: 7 };
+  } else if (u.includes('/console/api/requests/export')) {
+    return { ok: false, status: 400, json: async () => ({error: '只检查导出 URL'}) };
+  } else if (u.includes('/console/api/requests?')) {
+    if (unavailable) return { ok: false, status: 503, json: async () => ({error: '无数据库'}) };
+    body = { requests: [requestSummary], has_more: true, next_before_id: 44, generation: 12, generation_mismatch: generationMismatch };
+    generationMismatch = false;
   } else if (u.includes('/console/api/logs/detail')) {
     const id = Number((u.match(/id=(\d+)/) || [])[1]);
-    body = id === 6 ? legacyEvent : id === 5 ? errEvent : maskEvent;
+    body = id === 8 ? restoreEvent : id === 6 ? legacyEvent : id === 5 ? errEvent : maskEvent;
   } else if (u.includes('/console/api/logs')) {
     const toSummary = e => {
       const o = Object.assign({}, e);
@@ -355,6 +378,70 @@ const tick = (n = 6) => new Promise(async res => {
 
   // 日志页
   await drive('logs');
+  const requestDetail = byId.get('logDetail');
+  const click = async id => { const el = byId.get(id); el.fire('click', { target: el, currentTarget: el }); await tick(); };
+  check(calls.some(url => url.endsWith('/requests/detail?id=44&gen=12')), '请求详情：未携带代号');
+  check(byId.get('logList').innerHTML.includes('缓存 70.0%'), '请求列表：缓存率错误');
+  check(requestDetail.innerHTML.includes('缓存读取 7,000') && requestDetail.innerHTML.includes('缓存写入 2,000')
+    && requestDetail.innerHTML.includes('其他输入 1,000'), '缓存读写组成错误');
+  check(requestDetail.innerHTML.includes('原文（客户端发出）') && requestDetail.innerHTML.includes('上游返回')
+    && requestDetail.innerHTML.indexOf('UPSTREAM') < requestDetail.innerHTML.indexOf('CLIENT'), '请求详情：请求响应方向错误');
+  check(requestDetail.innerHTML.includes('data-trace-id="7"') && requestDetail.innerHTML.includes('请求结束'), '请求详情：下载 ID 或时间线缺失');
+  const timeline = requestDetail.innerHTML.split('class="req-timeline"')[1];
+  check(timeline.indexOf('请求开始') < timeline.indexOf('MASK') && timeline.indexOf('RESTORE') < timeline.indexOf('请求结束'), '请求时间线起止顺序错误');
+  let confirmed = false;
+  sandbox.confirm = () => { confirmed = true; return false; };
+  requestDetail.fire('click', { target: { closest: sel => sel === '[data-trace-id]' ? {dataset:{traceId:'7'}} : null } });
+  check(confirmed && !calls.some(url => url.includes('/trace/download')), '完整报文下载取消无效');
+  sandbox.confirm = () => true;
+  requestDetail.fire('click', { target: { closest: sel => sel === '[data-section]' ? {dataset:{section:'timeline'}} : null } });
+  requestDetail.scrollTop = 78;
+  for (const [usage, label] of [
+    [{ input_tokens: 10, cache_read_tokens: 0, cache_hit_rate: 0 }, '0.0%'],
+    [{ input_tokens: 10 }, '未提供'], [{input_tokens: 0}, '不适用'], [{invalid: true}, '数据异常'],
+    [{incomplete: true}, '采集不完整'],
+  ]) {
+    requestSummary.usage = usage;
+    await click('logRefresh');
+    check(requestDetail.innerHTML.includes(label), `缓存数据空值语义错误 ${label}`);
+  }
+  check(requestDetail.scrollTop === 78 && requestDetail.innerHTML.includes('data-section="timeline" aria-pressed="true"'), '刷新丢失详情状态');
+  const refreshCheck = byId.get('logAuto');
+  refreshCheck.checked = true;
+  refreshCheck.fire('change', { target: refreshCheck });
+  const poll = [...sandbox.__timers.values()].at(-1);
+  requestSummary.state = 'streaming';
+  requestSummary.usage = null;
+  poll(); await tick();
+  check(requestDetail.innerHTML.includes('等待响应'), '自动刷新：未展示等待响应状态');
+  requestSummary.state = 'completed';
+  requestSummary.usage = { input_tokens: 100, cache_read_tokens: 40 };
+  poll(); await tick();
+  check(requestDetail.innerHTML.includes('40.0%') && requestDetail.scrollTop === 78, '自动刷新：未保留详情位置或更新缓存率');
+  refreshCheck.checked = false;
+  refreshCheck.fire('change', { target: refreshCheck });
+  await click('logNext');
+  check(calls.some(u => u.includes('before_id=44&gen=12')), '请求翻页：缺少游标');
+  byId.get('requestStream').value = 'false';
+  byId.get('requestCache').value = 'hit';
+  byId.get('requestCache').fire('change', {}); await tick();
+  check(calls.some(u => u.includes('/requests?') && !u.includes('before_id') && u.includes('stream=false&cache=hit')), '请求筛选：参数或首页重置错误');
+  await click('logExport');
+  check(calls.some(u => u.includes('/requests/export?stream=false&cache=hit')), '导出未继承请求筛选');
+  const searchBox = byId.get('logSearch');
+  async function immediateExport(endpoint) {
+    searchBox.value = 'fresh query';
+    searchBox.fire('input', { target: searchBox });
+    await click('logExport');
+    check(calls.some(u => u.includes(endpoint + '/export?') && u.includes('q=fresh%20query')), '导出未使用最新搜索框内容 ' + endpoint);
+    searchBox.value = '';
+    searchBox.fire('input', { target: searchBox });
+  }
+  await immediateExport('/requests');
+  generationMismatch = true;
+  await click('logRefresh');
+  check(requestDetail.innerHTML.includes('请求结束'), '请求日志：换代后未重新加载详情');
+  await click('eventMode');
   const listHtml = byId.get('logList').innerHTML;
   check(listHtml.includes('MASK') && listHtml.includes('ERR'), '日志页：列表未渲染');
   const detail = byId.get('logDetail').innerHTML;
@@ -368,6 +455,7 @@ const tick = (n = 6) => new Promise(async res => {
   check(detail.includes('data-trace-id="7"'), '日志详情：导出按钮未带事件 id');
   check(!detail.includes('trRespRaw') && !detail.includes('req_raw'), '日志详情：不得内联完整报文');
   check(byId.get('logMeta').textContent.includes('共 3 条'), '日志页：缺总数');
+  await immediateExport('/logs');
 
   // 请求头面板：头名/值渲染、凭据打码标记、同名头不合并、列表行计数
   check(detail.includes('请求头') && detail.includes('class="pill">7<'), '日志详情：缺「请求头」面板');
@@ -394,6 +482,16 @@ const tick = (n = 6) => new Promise(async res => {
   const legacy = byId.get('logDetail').innerHTML;
   check(legacy.includes('按命中明细推算'), '老事件：未走「按命中明细推算」兜底');
   check(legacy.includes('{{PHONE_jkmnpq}}'), '老事件：推算结果缺占位符');
+  byId.get('logList').fire('click', {
+    target: { closest: sel => sel === '.lrow' ? {dataset:{logId:'8'}} : null },
+  });
+  await tick();
+  check(requestDetail.innerHTML.includes('上游返回') && !requestDetail.innerHTML.includes('发给上游')
+    && requestDetail.innerHTML.includes('返回客户端（还原后）'), '事件视图 RESTORE 方向错误');
+  unavailable = true;
+  await click('requestMode');
+  check(byId.get('eventMode').getAttribute('aria-pressed') === 'true' && byId.get('logList').innerHTML.includes('MASK'), '请求视图未自动回退');
+  unavailable = false;
 
   // 审计页
   await drive('audit');
@@ -466,6 +564,6 @@ function report() {
     for (const f of failures) console.error('   - ' + f);
     process.exit(1);
   }
-  console.log('✅ UI 冒烟通过（加载 + 6 个页面渲染 + 日志/审计/测试/敏感词交互）');
+  console.log('✅ UI 冒烟通过（加载 + 6 个页面渲染 + 请求聚合/缓存率/事件回退/审计/测试/敏感词交互）');
   process.exit(0);
 }

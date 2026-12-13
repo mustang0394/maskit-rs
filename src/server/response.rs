@@ -6,11 +6,12 @@
 
 use bytes::Bytes;
 use http_body_util::BodyExt;
-use hyper::body::Incoming;
+use hyper::body::Body;
 
 use crate::mask::engine::RestoreStats;
 use crate::mask::session::SessionStore;
 use crate::store::events::{Event, EventBus, EventItem, EventType};
+use crate::store::usage::{request_usage_from_value, RequestUsage, UsageCollector};
 use crate::stream::sse::{is_ndjson_ct, Framing, StreamState};
 
 /// 响应处理结果。
@@ -270,6 +271,218 @@ fn parse_data_line(line: &str) -> (String, Option<serde_json::Value>) {
     }
 }
 
+/// 只摘取明确的回复文本。流式片段先拼接再清洗，避免凭据被分片后逃过匹配。
+/// 签名、工具参数、元数据及不透明的推理块不写入摘要。
+#[derive(Default)]
+struct ReplyPreview {
+    text: String,
+    chars: usize,
+    truncated: bool,
+    last: Option<&'static str>,
+}
+
+impl ReplyPreview {
+    fn append(&mut self, value: &str) {
+        let room = crate::mask::tree::DIALOG_MAX_CHARS - self.chars;
+        let mut chars = value.chars();
+        for ch in chars.by_ref().take(room) {
+            self.text.push(ch);
+            self.chars += 1;
+        }
+        self.truncated |= chars.next().is_some();
+    }
+
+    fn add(&mut self, kind: &'static str, value: &str) {
+        if self.truncated || value.is_empty() {
+            return;
+        }
+        if self.last != Some(kind) {
+            if self.last.is_some() {
+                self.append("\n");
+            }
+            self.last = Some(kind);
+            self.append(kind);
+        }
+        self.append(value);
+    }
+
+    fn tool(&mut self, name: Option<&str>) {
+        if let Some(name) = name.filter(|s| !s.is_empty()) {
+            self.last = None;
+            if !self.text.is_empty() {
+                self.append("\n");
+            }
+            self.add("[工具] ", name);
+        } else if self.last != Some("[工具] ") {
+            self.add("[工具] ", "参数已省略");
+        }
+    }
+
+    fn content(&mut self, v: &serde_json::Value, kind: &'static str) {
+        if let Some(s) = v.as_str() {
+            self.add(kind, s);
+            return;
+        }
+        if let Some(items) = v.as_array() {
+            for item in items {
+                if self.truncated {
+                    break;
+                }
+                self.block(item, kind);
+            }
+        }
+    }
+
+    fn block(&mut self, v: &serde_json::Value, kind: &'static str) {
+        match v["type"].as_str().unwrap_or("") {
+            "thinking" => self.add("[推理] ", v["thinking"].as_str().unwrap_or_default()),
+            "tool_use" | "function_call" | "custom_tool_call" => self.tool(v["name"].as_str()),
+            "text" | "output_text" | "summary_text" | "reasoning_text" | "reasoning.text" | "" => {
+                self.add(
+                    kind,
+                    v["text"]
+                        .as_str()
+                        .or_else(|| v.as_str())
+                        .unwrap_or_default(),
+                );
+            }
+            "refusal" => self.add(kind, v["refusal"].as_str().unwrap_or_default()),
+            _ => {}
+        }
+    }
+
+    fn message(&mut self, msg: &serde_json::Value) {
+        for key in [
+            "reasoning_content",
+            "reasoning",
+            "reasoning_details",
+            "thinking",
+        ] {
+            self.content(&msg[key], "[推理] ");
+        }
+        self.content(&msg["content"], "");
+        self.content(&msg["refusal"], "");
+        if let Some(tools) = msg["tool_calls"].as_array() {
+            for tool in tools {
+                if self.truncated {
+                    break;
+                }
+                self.tool(tool["function"]["name"].as_str());
+            }
+        }
+        if msg["function_call"].is_object() {
+            self.tool(msg["function_call"]["name"].as_str());
+        }
+    }
+
+    fn frame(&mut self, v: &serde_json::Value) {
+        if self.truncated {
+            return;
+        }
+        let delta = &v["delta"];
+        match v["type"].as_str().unwrap_or("") {
+            "response.output_text.delta" | "response.refusal.delta" => self.content(delta, ""),
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                self.content(delta, "[推理] ")
+            }
+            "response.output_item.added" => self.block(&v["item"], ""),
+            "response.function_call_arguments.delta" => self.tool(None),
+            "content_block_start" => self.block(&v["content_block"], ""),
+            "content_block_delta" => match delta["type"].as_str() {
+                Some("input_json_delta") => self.tool(None),
+                Some("signature_delta") => {}
+                _ => {
+                    self.content(&delta["thinking"], "[推理] ");
+                    self.content(&delta["text"], "");
+                }
+            },
+            // 完成帧通常重放先前已累计的所有 delta。只在没有增量时读取快照。
+            "response.completed" if self.text.is_empty() => self.snapshot(&v["response"]),
+            ty if ty.starts_with("response.") => {}
+            _ => self.snapshot(v),
+        }
+    }
+
+    fn snapshot(&mut self, v: &serde_json::Value) {
+        if let Some(choices) = v["choices"].as_array() {
+            for choice in choices {
+                if self.truncated {
+                    break;
+                }
+                self.message(choice.get("delta").unwrap_or(&choice["message"]));
+                self.content(&choice["text"], "");
+            }
+        } else if let Some(output) = v["output"].as_array() {
+            for item in output {
+                if self.truncated {
+                    break;
+                }
+                match item["type"].as_str() {
+                    Some("reasoning") => self.content(&item["summary"], "[推理] "),
+                    Some("message") => self.message(item),
+                    _ => self.block(item, ""),
+                }
+            }
+        } else {
+            self.message(v.get("message").unwrap_or(v));
+            for key in ["output_text", "text", "response"] {
+                if let Some(s) = v[key].as_str() {
+                    self.add("", s);
+                }
+            }
+        }
+    }
+
+    fn finish(mut self, meta: &StreamMeta) -> String {
+        if self.truncated && !meta.keep_plaintext {
+            // 截断可能切开凭据，去掉末尾未完成的字串后再执行统一清洗。
+            self.text.truncate(
+                self.text
+                    .rfind(|c: char| c.is_whitespace() || !c.is_ascii())
+                    .unwrap_or(0),
+            );
+        }
+        let mut text = dialog_for_log(&self.text, meta.keep_plaintext, &meta.secret_prefixes);
+        if self.truncated {
+            text.push_str("\n…（已截断）");
+        }
+        text
+    }
+
+    // 限制上游摘要观察范围，但流尾用量必须继续采集。
+    fn observe(&mut self, usage: &mut UsageCollector, data: &[u8], left: &mut usize) {
+        let take = (*left).min(data.len());
+        usage.push_with(&data[..take], |v| self.frame(v));
+        *left -= take;
+        if take < data.len() {
+            self.truncated = true;
+            usage.push(&data[take..]);
+        }
+    }
+
+    fn encoded(bytes: &[u8], protocol: &str) -> (Self, RequestUsage) {
+        let mut summary = Self::default();
+        let mut collector = UsageCollector::new(protocol);
+        collector.push_with(bytes, |v| summary.frame(v));
+        let usage = collector.finish_with(|v| summary.frame(v));
+        (summary, usage)
+    }
+}
+
+#[derive(Default)]
+struct WholeCapture {
+    upstream: ReplyPreview,
+    restored: ReplyPreview,
+    usage: RequestUsage,
+}
+
+impl WholeCapture {
+    fn json(&mut self, v: &serde_json::Value, protocol: &str) {
+        self.usage = request_usage_from_value(v, protocol);
+        self.upstream.frame(v);
+    }
+}
+
 /// 处理整包响应(非流式路径)。
 ///
 /// 关键约束：**已路由的流量绝不能让占位符原样出去**（与请求侧 `fail_closed`
@@ -281,20 +494,42 @@ pub fn process_whole(
     store: &SessionStore,
     cmdblock: &crate::cmdblock::CmdBlockEngine,
 ) -> ResponseOutcome {
+    process_whole_inner(
+        body,
+        ct,
+        sid,
+        store,
+        cmdblock,
+        "",
+        &mut WholeCapture::default(),
+    )
+}
+
+fn process_whole_inner(
+    body: &[u8],
+    ct: &str,
+    sid: &str,
+    store: &SessionStore,
+    cmdblock: &crate::cmdblock::CmdBlockEngine,
+    protocol: &str,
+    capture: &mut WholeCapture,
+) -> ResponseOutcome {
     let mut stats = RestoreStats::default();
     let text = String::from_utf8_lossy(body).to_string();
     let c = ct.to_ascii_lowercase();
     let mut blocked = false;
-    // token 用量从**上游原始响应**提取(还原不改数字,但原始体最可靠)
-    let usage = crate::store::usage::extract_usage(&text);
+    let mut parsed = false;
 
     let restored_text = if c.contains("json") && !is_ndjson_ct(&c) {
         // 整包 JSON:整树还原
         match serde_json::from_str::<serde_json::Value>(&text) {
             Ok(v) => {
+                parsed = true;
+                capture.json(&v, protocol);
                 let out = crate::mask::tree::restore_tree(&v, sid, store, &mut stats, 0);
                 // 命令拦截(非流式:通道由 JSON 键名判定,final=true)
                 let out = cmdblock.process_tree(out, sid, store, &mut blocked);
+                capture.restored.frame(&out);
                 serde_json::to_string(&out).unwrap_or(text.clone())
             }
             Err(_) => {
@@ -370,19 +605,34 @@ pub fn process_whole(
         // 纯文本 / XML / 未声明类型的响应：既不是 JSON 也不是 SSE。
         // 直接对整段做一次还原（先试 JSON 树，能解析就按树还原以免弄坏转义）。
         match serde_json::from_str::<serde_json::Value>(&text) {
-            Ok(v) => serde_json::to_string(&crate::mask::tree::restore_tree(
-                &v, sid, store, &mut stats, 0,
-            ))
-            .unwrap_or_else(|_| text.clone()),
+            Ok(v) => {
+                parsed = true;
+                capture.json(&v, protocol);
+                let restored = crate::mask::tree::restore_tree(&v, sid, store, &mut stats, 0);
+                capture.restored.frame(&restored);
+                serde_json::to_string(&restored).unwrap_or_else(|_| text.clone())
+            }
             Err(_) => crate::mask::engine::restore_final(&text, sid, false, store, &mut stats),
         }
     } else {
         text.clone()
     };
 
+    if !parsed
+        && c.starts_with("text/plain")
+        && !text.trim_start().starts_with(['{', '['])
+        && !text.lines().any(|l| l.trim_start().starts_with("data:"))
+    {
+        capture.upstream.add("", &text);
+        capture.restored.add("", &restored_text);
+    } else if !parsed {
+        // 整包聚合的 SSE/NDJSON 复用流式分帧，不把帧协议、签名或元数据作为正文。
+        (capture.upstream, capture.usage) = ReplyPreview::encoded(body, protocol);
+        capture.restored = ReplyPreview::encoded(restored_text.as_bytes(), protocol).0;
+    }
     ResponseOutcome {
         body: Bytes::from(restored_text.into_bytes()),
-        usage,
+        usage: capture.usage.legacy(),
         restored: stats.restored,
         unresolved: stats.unresolved,
         degraded: stats.degraded,
@@ -521,8 +771,8 @@ impl Drop for SessionGuard {
 ///
 /// 用 `Body::from_stream` 把处理后的 chunk 直接下发 —— 首字延迟不等待整段生成。
 #[allow(clippy::too_many_arguments)] // 上游/回调/会话/上下文参数天然多；已用结构体承载 meta
-pub fn stream_response(
-    body: Incoming,
+pub fn stream_response<B>(
+    body: B,
     framing: Framing,
     sid: String,
     store: &'static SessionStore,
@@ -531,7 +781,11 @@ pub fn stream_response(
     cmdblock: std::sync::Arc<crate::cmdblock::CmdBlockEngine>,
     bus: std::sync::Arc<EventBus>,
     meta: StreamMeta,
-) -> axum::body::Body {
+) -> axum::body::Body
+where
+    B: Body<Data = Bytes> + Unpin + Send + 'static,
+    B::Error: Send,
+{
     let mut state = StreamState::new(framing);
     let stream = async_stream::stream! {
         // 守卫按值捕获在生成器状态里：正常结束、断连、未 poll 即丢弃、panic
@@ -539,7 +793,9 @@ pub fn stream_response(
         // 漏释放就是**永久**内存泄漏。
         let _session_guard = guard;
         let mut stats_total = RestoreStats::default();
-        let mut usage_total = crate::store::usage::Usage::default();
+        let mut usage = UsageCollector::new(&meta.protocol);
+        let mut upstream = ReplyPreview::default();
+        let mut preview_left = state.keep_max;
         let mut out_total = 0usize;
         let mut first_byte_ms = 0u64;
         let stream_t0 = std::time::Instant::now();
@@ -555,8 +811,29 @@ pub fn stream_response(
         let mut trace_raw_total = 0usize;
         let mut trace_out_total = 0usize;
         let mut trace_truncated = false;
+        // 响应头已发送。用 body 错误通知下游，并记录实际收到的上游状态码。
+        let fail = |reason: &'static str, resp_bytes| {
+            bus.emit(Event {
+                event_type: EventType::Err,
+                method: meta.method.clone(),
+                path: meta.path.clone(),
+                status: meta.status,
+                reason: reason.into(),
+                protocol: meta.protocol.clone(),
+                model: meta.model.clone(),
+                session_id: sid.clone(),
+                req_bytes: meta.req_bytes,
+                resp_bytes,
+                stream_actual: "stream".into(),
+                ..Default::default()
+            });
+            std::io::Error::other(reason)
+        };
         while let Some(frame) = s.frame().await {
-            let Ok(f) = frame else { break };
+            let Ok(f) = frame else {
+                yield Err(fail("upstream_stream_read_failed", out_total));
+                return;
+            };
             let Some(raw) = f.data_ref() else { continue };
             if trace_max > 0 {
                 trace_raw_total += raw.len();
@@ -576,23 +853,25 @@ pub fn stream_response(
                 let mut buf = Vec::new();
                 if let Err(e) = dec.push(raw, &mut buf) {
                     tracing::warn!("[decode] 流式解压失败: {e}；流将中断");
-                    break;
+                    yield Err(fail("upstream_stream_decode_failed", out_total));
+                    return;
                 }
                 decoded_buf = buf;
                 &decoded_buf
             } else {
                 raw
             };
+            // 空切片是 StreamState 的 EOF 信号。中间分片可能尚未解出明文。
+            if data.is_empty() {
+                continue;
+            }
             let (out, stats) = state.push(data, &sid, store);
             if first_byte_ms == 0 && !out.is_empty() {
                 first_byte_ms =
                     meta.upstream_ms + stream_t0.elapsed().as_millis() as u64;
             }
-            // 逐块采集 usage（流末 usage 只出现在最后几块，不受文本留存上限影响）
-            if !out.is_empty() {
-                let text = String::from_utf8_lossy(data);
-                usage_total.merge(&crate::store::usage::extract_usage(&text));
-            }
+            // 上游原始分片可能跨事件边界，甚至尚未产生下行字节。
+            upstream.observe(&mut usage, data, &mut preview_left);
             // 计数与样本一起合并：只加计数会让流式响应永远没有未还原样本，
             // 控制台只能显示「未还原 N 处」而看不到具体字符串。
             stats_total.merge(&stats);
@@ -621,6 +900,7 @@ pub fn stream_response(
             let mut tail_bytes = Vec::new();
             match dec.finish(&mut tail_bytes) {
                 Ok(()) if !tail_bytes.is_empty() => {
+                    upstream.observe(&mut usage, &tail_bytes, &mut preview_left);
                     let (out, stats) = state.push(&tail_bytes, &sid, store);
                     stats_total.merge(&stats);
                     out_total += out.len();
@@ -646,7 +926,11 @@ pub fn stream_response(
                     }
                 }
                 Ok(()) => {}
-                Err(e) => tracing::warn!("[decode] 流式解压收尾失败: {e}"),
+                Err(e) => {
+                    tracing::warn!("[decode] 流式解压收尾失败: {e}");
+                    yield Err(fail("upstream_stream_finish_failed", out_total));
+                    return;
+                }
             }
         }
         // 流末：flush 残余
@@ -679,8 +963,14 @@ pub fn stream_response(
         let mut rmeta = meta.clone();
         rmeta.resp_bytes = out_total;
         rmeta.first_byte_ms = first_byte_ms.max(meta.upstream_ms);
-        rmeta.resp_dialog = dialog_for_log(&state.kept, meta.keep_plaintext, &meta.secret_prefixes);
-        emit_restore(&bus, &sid, &rmeta, &stats_total, store, blocked, "stream");
+        let request_usage = usage.finish_with(|v| upstream.frame(v));
+        let usage_total = request_usage.legacy();
+        let (mut restored, _) = ReplyPreview::encoded(state.kept.as_bytes(), &meta.protocol);
+        restored.truncated |= out_total > state.kept.len();
+        rmeta.resp_dialog = restored.finish(&meta);
+        let upstream_dialog = upstream.finish(&meta);
+        crate::server::tracking::record_usage(request_usage);
+        emit_restore_with_preview(&bus, &sid, &rmeta, &stats_total, store, blocked, "stream", upstream_dialog);
 
         // 完整报文（响应侧）：上游原始 SSE/NDJSON 字节 + 还原后下发字节。
         if trace_max > 0 {
@@ -711,7 +1001,7 @@ pub fn stream_response(
             hook(&meta.model, &usage_total);
         }
         if meta.response_scan {
-            let findings = scan_response_pii(
+            let findings = scan_response_with_prefixes(
                 &state.kept,
                 &sid,
                 store,
@@ -720,6 +1010,7 @@ pub fn stream_response(
                 crate::mask::rules::CheckOptions {
                     ipv4_skip_net_broadcast: meta.ipv4_skip_net_broadcast,
                 },
+            &meta.secret_prefixes,
             );
             emit_scanwarn(&bus, &sid, &meta, findings);
         }
@@ -811,6 +1102,29 @@ pub fn emit_restore(
     blocked: bool,
     stream_actual: &str,
 ) {
+    emit_restore_with_preview(
+        bus,
+        sid,
+        meta,
+        stats,
+        store,
+        blocked,
+        stream_actual,
+        String::new(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_restore_with_preview(
+    bus: &EventBus,
+    sid: &str,
+    meta: &StreamMeta,
+    stats: &RestoreStats,
+    store: &SessionStore,
+    blocked: bool,
+    stream_actual: &str,
+    upstream_dialog: String,
+) {
     let (status, restored, unresolved) = if blocked {
         ("blocked", stats.restored, stats.unresolved)
     } else if stats.unresolved > 0 {
@@ -848,6 +1162,7 @@ pub fn emit_restore(
         restored: restored as usize,
         count: restored as usize,
         dialog: meta.resp_dialog.clone(),
+        masked_dialog: upstream_dialog,
         request_headers: meta.request_headers.clone(),
         message: String::new(),
         ..Default::default()
@@ -912,25 +1227,12 @@ pub fn process_and_emit(
     bus: &EventBus,
     meta: &StreamMeta,
 ) -> ResponseOutcome {
-    let outcome = process_whole(body, ct, sid, store, cmdblock);
+    let mut capture = WholeCapture::default();
+    let outcome = process_whole_inner(body, ct, sid, store, cmdblock, &meta.protocol, &mut capture);
     let mut meta = meta.clone();
     meta.resp_bytes = outcome.body.len();
-    // 非流式：dialog = **还原后**的助手回复
-    meta.resp_dialog = serde_json::from_slice::<serde_json::Value>(&outcome.body)
-        .map(|v| crate::mask::tree::extract_dialog_text(&v))
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| {
-            let t = String::from_utf8_lossy(&outcome.body);
-            t.chars()
-                .take(crate::mask::tree::DIALOG_MAX_CHARS)
-                .collect()
-        });
-    meta.resp_dialog = dialog_for_log(
-        &meta.resp_dialog,
-        meta.keep_plaintext,
-        &meta.secret_prefixes,
-    );
+    meta.resp_dialog = capture.restored.finish(&meta);
+    let upstream_dialog = capture.upstream.finish(&meta);
     let meta = &meta;
     let stats = RestoreStats {
         restored: outcome.restored,
@@ -938,7 +1240,17 @@ pub fn process_and_emit(
         degraded: outcome.degraded,
         samples: outcome.unresolved_samples.clone(),
     };
-    emit_restore(bus, sid, meta, &stats, store, outcome.blocked, "whole");
+    crate::server::tracking::record_usage(capture.usage);
+    emit_restore_with_preview(
+        bus,
+        sid,
+        meta,
+        &stats,
+        store,
+        outcome.blocked,
+        "whole",
+        upstream_dialog,
+    );
     // 响应侧完整报文：上游原始响应（含占位符，排查未还原的关键证据）+ 还原后响应。
     if meta.trace_max_bytes > 0 {
         let max = meta.trace_max_bytes;
@@ -970,7 +1282,7 @@ pub fn process_and_emit(
     // 响应侧 PII 扫描 + 审计
     let text = String::from_utf8_lossy(&outcome.body).to_string();
     if meta.response_scan {
-        let findings = scan_response_pii(
+        let findings = scan_response_with_prefixes(
             &text,
             sid,
             store,
@@ -979,6 +1291,7 @@ pub fn process_and_emit(
             crate::mask::rules::CheckOptions {
                 ipv4_skip_net_broadcast: meta.ipv4_skip_net_broadcast,
             },
+            &meta.secret_prefixes,
         );
         emit_scanwarn(bus, sid, meta, findings);
     }
@@ -1007,6 +1320,30 @@ pub fn scan_response_pii(
     keep_plaintext: bool,
     check_opts: crate::mask::rules::CheckOptions,
 ) -> Vec<EventItem> {
+    let prefixes = crate::mask::engine::default_secret_prefixes()
+        .iter()
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>();
+    scan_response_with_prefixes(
+        text,
+        sid,
+        store,
+        builtin_rules,
+        keep_plaintext,
+        check_opts,
+        &prefixes,
+    )
+}
+
+fn scan_response_with_prefixes(
+    text: &str,
+    sid: &str,
+    store: &SessionStore,
+    builtin_rules: &std::collections::BTreeMap<String, bool>,
+    keep_plaintext: bool,
+    check_opts: crate::mask::rules::CheckOptions,
+    prefixes: &[String],
+) -> Vec<EventItem> {
     use crate::mask::rules::{self, RULES};
     let s = store.get(sid);
     let known: std::collections::HashSet<String> = s
@@ -1022,10 +1359,55 @@ pub fn scan_response_pii(
     let scan_text = crate::util::truncate_utf8(text, 512 * 1024);
     let mut found: Vec<EventItem> = Vec::new();
     let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut record = |label: &str, orig: &str| {
+        if found.len() >= 10
+            || known.contains(orig)
+            || !seen.insert((label.to_owned(), orig.to_owned()))
+        {
+            return;
+        }
+        let cred = crate::config::is_credential_label(label);
+        let mut item = EventItem {
+            label: label.to_string(),
+            token: String::new(),
+            original: String::new(),
+            cred,
+            digest: String::new(),
+            preview: crate::mask::engine::preview(orig, label),
+            length: orig.chars().count(),
+            hash: String::new(),
+            restored: false,
+        };
+        if cred {
+            item.digest = crate::mask::validators::cred_digest(orig);
+        }
+        if keep_plaintext || !cred {
+            item.original = orig.to_string();
+        }
+        found.push(item);
+    };
+    if rules::rule_enabled("API_KEY", builtin_rules) {
+        if let Some(rx) = crate::mask::engine::prefix_regex(prefixes) {
+            for (s, e) in crate::mask::engine::prefix_match_spans(scan_text, &rx, prefixes) {
+                record("API_KEY", &scan_text[s..e]);
+            }
+        }
+    }
     // 跨规则豁免集（CONNSTR 否决 → EMAIL 跳过）。
     // 与 `engine::mask` 同口径：存原文片段而非坐标（那边会因为 splice 而
     // 坐标失效；本函数虽不 splice，也统一用文本判定避免两边语义漂移）。
     let mut exempt_conn: Vec<String> = Vec::new();
+    fn contains_span(parents: &[std::ops::Range<usize>], range: &std::ops::Range<usize>) -> bool {
+        let i = parents.partition_point(|p| p.end <= range.start);
+        parents
+            .get(i)
+            .is_some_and(|p| p.start <= range.start && p.end >= range.end)
+    }
+    let mut emails = Vec::new();
+    let mut ibans = Vec::new();
+    // 两条 IPv6 规则分别按原文顺序产出，分开查找，避免依赖 IPv4 开关或跨规则排序。
+    let mut private_v6 = Vec::new();
+    let mut public_v6 = Vec::new();
     for rule in RULES.iter() {
         if !rules::rule_enabled(rule.label, builtin_rules) {
             continue;
@@ -1033,7 +1415,8 @@ pub fn scan_response_pii(
         if !rule.may_hit(scan_text) {
             continue;
         }
-        for caps in rule.rx.captures_iter(scan_text) {
+        let nested = rules::NestedFields::collect(rule.label, scan_text, builtin_rules, check_opts);
+        for (caps, mut range) in rule.candidates(scan_text) {
             let m0 = caps.get(0).unwrap();
             let m = caps.get(rule.value_group).unwrap_or(m0);
             let orig = m.as_str();
@@ -1053,35 +1436,27 @@ pub fn scan_response_pii(
             {
                 continue;
             }
-            if known.contains(orig) {
-                continue; // 本会话已知值，不是幻觉
-            }
-            let key = (rule.label.to_string(), orig.to_string());
-            if !seen.insert(key) {
+            // 在过滤会话已知值前记录完整范围，按位置抑制被父字段覆盖的候选。
+            let covered = match rule.label {
+                "PHONE" | "LANDLINE" | "IBAN" => contains_span(&emails, &range),
+                "CARD" => contains_span(&emails, &range) || contains_span(&ibans, &range),
+                "IP_PRIVATE" | "IP_INTERNAL" | "IP_PUBLIC" => {
+                    contains_span(&private_v6, &range) || contains_span(&public_v6, &range)
+                }
+                _ => false,
+            };
+            if covered {
                 continue;
             }
-            if found.len() >= 10 {
-                break;
+            nested.expand(&mut range, |_, _| {});
+            match rule.label {
+                "EMAIL" => emails.push(range.clone()),
+                "IBAN" => ibans.push(range.clone()),
+                "IPV6_PRIVATE" if orig.contains('.') => private_v6.push(range.clone()),
+                "IPV6_PUBLIC" if orig.contains('.') => public_v6.push(range.clone()),
+                _ => {}
             }
-            let cred = crate::config::is_credential_label(rule.label);
-            let mut item = EventItem {
-                label: rule.label.to_string(),
-                token: String::new(),
-                original: String::new(),
-                cred,
-                digest: String::new(),
-                preview: crate::mask::engine::preview(orig, rule.label),
-                length: orig.chars().count(),
-                hash: String::new(),
-                restored: false,
-            };
-            if cred {
-                item.digest = crate::mask::validators::cred_digest(orig);
-            }
-            if keep_plaintext || !cred {
-                item.original = orig.to_string();
-            }
-            found.push(item);
+            record(rule.label, &scan_text[range]);
         }
     }
     found
@@ -1141,6 +1516,114 @@ mod tests {
     fn mask_and_register(parts: &(Config, SessionStore, CustomWords), text: &str) -> String {
         let ctx = MaskCtx::new(&parts.0, &parts.1, "r".into(), &parts.2);
         ctx.mask(text)
+    }
+
+    #[test]
+    fn request_log_whole_preview_and_legacy_usage() {
+        let parts = setup();
+        let original = "13800138000";
+        let masked = mask_and_register(&parts, original);
+        assert_ne!(masked, original);
+        let body = serde_json::json!({
+            "choices": [{"message":{"reasoning_content":"检查", "content":masked,
+                "tool_calls":[{"function":{"name":"lookup", "arguments":"not-in-preview"}}]}}],
+            "usage":{"prompt_tokens":10,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":6}}
+        });
+        let cmd = crate::cmdblock::CmdBlockEngine::new(&parts.0);
+        let bus = EventBus::new();
+        let outcome = process_and_emit(
+            body.to_string().as_bytes(),
+            "application/json",
+            "r",
+            Box::leak(Box::new(parts.1)),
+            &cmd,
+            &bus,
+            &StreamMeta::default(),
+        );
+        assert_eq!(outcome.usage.prompt_tokens, 10);
+        assert_eq!(outcome.usage.completion_tokens, 2);
+        let rows = bus.recent(10);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].masked_dialog,
+            format!("[推理] 检查\n{masked}\n[工具] lookup")
+        );
+        assert_eq!(
+            rows[0].dialog,
+            format!("[推理] 检查\n{original}\n[工具] lookup")
+        );
+    }
+
+    #[test]
+    fn request_log_sse_redacts_joined_text_and_skips_signatures() {
+        let mut meta = StreamMeta {
+            secret_prefixes: vec!["demo-".into()],
+            ..Default::default()
+        };
+        let parts = [
+            serde_json::json!({"type":"content_block_delta","delta":{"thinking":"推理"}}),
+            serde_json::json!({"type":"content_block_delta","delta":{"text":"demo-"}}),
+            // 短尾纯字母会被共享前缀规则视作普通标识符，样例需命中凭据规则。
+            serde_json::json!({"type":"content_block_delta","delta":{"text":"exampleexample7"}}),
+            serde_json::json!({"type":"content_block_delta","delta":{"type":"signature_delta","signature":"hidden"}}),
+            serde_json::json!({"type":"content_block_start","content_block":{"type":"redacted_thinking","data":"hidden"}}),
+            serde_json::json!({"type":"content_block_start","content_block":{"type":"tool_use","name":"lookup","input":{"secret":"hidden"}}}),
+        ];
+        let encoded = parts
+            .iter()
+            .map(|v| format!("data: {v}\r\n\r\n"))
+            .collect::<String>();
+        let (preview, _) = ReplyPreview::encoded(encoded.as_bytes(), "messages");
+        let clean = preview.finish(&meta);
+        assert!(clean.contains("[推理] 推理") && clean.contains("[工具] lookup"));
+        assert!(!clean.contains("hidden") && !clean.contains("exampleexample"));
+        assert_eq!(clean, "[推理] 推理\n[REDACTED]\n[工具] lookup");
+        meta.keep_plaintext = true;
+        let full = ReplyPreview::encoded(encoded.as_bytes(), "messages")
+            .0
+            .finish(&meta);
+        assert_eq!(full, "[推理] 推理\ndemo-exampleexample7\n[工具] lookup");
+    }
+
+    #[test]
+    fn request_log_responses_delta_and_final_usage() {
+        let bytes = concat!(
+            r#"data: {"type":"response.output_text.delta","delta":"hello"}"#, "\n\n",
+            r#"data: {"type":"response.completed","response":{"output_text":"hello","usage":{"input_tokens":10,"input_tokens_details":{"cached_tokens":6}}}}"#
+        ).as_bytes();
+        let mut summary = ReplyPreview::default();
+        let mut collector = UsageCollector::new("responses");
+        for b in bytes.chunks(1) {
+            collector.push_with(b, |v| summary.frame(v));
+        }
+        let usage = collector.finish_with(|v| summary.frame(v));
+        assert_eq!(usage.cache_hit_rate, Some(0.6));
+        assert_eq!(summary.finish(&StreamMeta::default()), "hello");
+    }
+
+    #[test]
+    fn request_log_preview_limit_keeps_tail_usage() {
+        let mut collector = UsageCollector::new("chat_completions");
+        let mut preview = ReplyPreview::default();
+        let mut left = 3;
+        let body = concat!(
+            r#"data: {"choices":[{"delta":{"content":"not persisted"}}]}"#,
+            "\n\n",
+            r#"data: {"usage":{"prompt_tokens":8,"completion_tokens":2}}"#
+        );
+        preview.observe(&mut collector, body.as_bytes(), &mut left);
+        let usage = collector.finish_with(|v| preview.frame(v));
+        assert_eq!(usage.input_tokens, Some(8));
+        assert!(preview.truncated && preview.text.is_empty());
+    }
+
+    #[test]
+    fn request_log_bounded_preview() {
+        let mut preview = ReplyPreview::default();
+        preview.add("", &"中".repeat(crate::mask::tree::DIALOG_MAX_CHARS + 1));
+        let text = preview.finish(&StreamMeta::default());
+        assert!(text.ends_with("已截断）"));
+        assert!(text.chars().count() <= crate::mask::tree::DIALOG_MAX_CHARS + 10);
     }
 
     #[test]
@@ -1262,6 +1745,143 @@ mod tests {
         }
     }
 
+    type TestFrame = Result<Bytes, std::io::Error>;
+
+    fn test_stream(
+        parts: (Config, SessionStore, CustomWords),
+        frames: Vec<TestFrame>,
+        framing: Framing,
+        kind: Option<crate::stream::decode::StreamDecodeKind>,
+    ) -> (
+        axum::body::Body,
+        std::sync::Arc<EventBus>,
+        &'static SessionStore,
+    ) {
+        let (cfg, store, _) = parts;
+        let store = Box::leak(Box::new(store));
+        let bus = EventBus::new();
+        let body = stream_response(
+            axum::body::Body::from_stream(futures_util::stream::iter(frames)),
+            framing,
+            "r".into(),
+            store,
+            SessionGuard::new("r", store),
+            kind.map(crate::stream::decode::StreamDecoder::new),
+            std::sync::Arc::new(crate::cmdblock::CmdBlockEngine::new(&cfg)),
+            bus.clone(),
+            StreamMeta::default(),
+        );
+        (body, bus, store)
+    }
+
+    #[tokio::test]
+    async fn proxy_stream_failures_do_not_flush_or_report_success() {
+        use crate::stream::decode::StreamDecodeKind::Gzip;
+        let partial = Bytes::from_static(b"data: {}\n\ndata: {\"unfinished\":");
+        let cases = [
+            (
+                vec![Ok(partial), Err(std::io::Error::other("read failed"))],
+                None,
+                "upstream_stream_read_failed",
+            ),
+            (
+                vec![Ok(Bytes::from_static(b"bad gzip header"))],
+                Some(Gzip),
+                "upstream_stream_decode_failed",
+            ),
+            (
+                vec![Ok(Bytes::from_static(b"\x1f\x8b"))],
+                Some(Gzip),
+                "upstream_stream_finish_failed",
+            ),
+        ];
+        for (frames, kind, reason) in cases {
+            let (body, bus, store) = test_stream(setup(), frames, Framing::Sse, kind);
+            let mut data = body.into_data_stream();
+            use futures_util::StreamExt;
+            if kind.is_none() {
+                assert_eq!(data.next().await.unwrap().unwrap(), "data: {}\n\n");
+            }
+            assert!(matches!(data.next().await, Some(Err(_))), "{reason}");
+            drop(data);
+            assert!(store.get("r").is_none());
+            let events = bus.recent(10);
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].event_type, EventType::Err);
+            assert_eq!(events[0].reason, reason);
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_stream_empty_chunks_preserve_frames() {
+        use crate::stream::decode::StreamDecodeKind::{Deflate, Gzip};
+        use flate2::{write::GzEncoder, write::ZlibEncoder, Compression};
+        use std::io::Write;
+        for (framing, prefix, sep) in [
+            (Framing::Sse, "data: ", "\n\n"),
+            (Framing::Ndjson, "", "\n"),
+        ] {
+            let text = "中文分片".repeat(64);
+            let event = format!(r#"{prefix}{{"text":"{text}"}}{sep}"#);
+            let plain = event.repeat(2);
+            let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+            gzip.write_all(plain.as_bytes()).unwrap();
+            let mut zlib = ZlibEncoder::new(Vec::new(), Compression::default());
+            zlib.write_all(plain.as_bytes()).unwrap();
+            for (kind, bytes) in [
+                (None, plain.as_bytes().to_vec()),
+                (Some(Gzip), gzip.finish().unwrap()),
+                (Some(Deflate), zlib.finish().unwrap()),
+            ] {
+                let frames = bytes
+                    .chunks(1)
+                    .flat_map(|b| [Ok(Bytes::copy_from_slice(b)), Ok(Bytes::new())])
+                    .collect();
+                let (body, _, store) = test_stream(setup(), frames, framing, kind);
+                let out = axum::body::to_bytes(body, 65536).await.unwrap();
+                assert_eq!(out, plain, "{kind:?}");
+                assert!(store.get("r").is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_stream_random_gzip_chunks_restore_split_placeholder() {
+        use crate::stream::decode::StreamDecodeKind::Gzip;
+        use rand::{Rng, SeedableRng};
+        use std::io::Write;
+
+        let parts = setup();
+        let original = "13800138000";
+        let masked = mask_and_register(&parts, original);
+        assert_ne!(masked, original);
+        let (a, b) = masked.split_at(masked.len() / 2);
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        for part in [a, b] {
+            let data = serde_json::json!({"choices":[{"delta":{"content":part}}]});
+            write!(enc, "data: {data}\n\n").unwrap();
+        }
+        enc.write_all(b"data: [DONE]\n\n").unwrap();
+        let bytes = enc.finish().unwrap();
+        let mut rest = bytes.as_slice();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(17);
+        let mut frames = Vec::new();
+        while !rest.is_empty() {
+            let (chunk, tail) = rest.split_at(rng.gen_range(1..=rest.len().min(11)));
+            frames.push(Ok(Bytes::copy_from_slice(chunk)));
+            rest = tail;
+        }
+        let (body, bus, _) = test_stream(parts, frames, Framing::Sse, Some(Gzip));
+        let out = axum::body::to_bytes(body, 65536).await.unwrap();
+        let rows = bus.recent(10);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].masked_dialog, masked);
+        assert_eq!(rows[0].dialog, original);
+        let text = std::str::from_utf8(&out).unwrap();
+        assert_eq!(text.matches(original).count(), 1);
+        assert!(text.ends_with("data: [DONE]\n\n"));
+    }
+
     #[test]
     fn session_guard_releases_and_disarm_transfers() {
         let store: &'static SessionStore = Box::leak(Box::new(SessionStore::new()));
@@ -1297,6 +1917,28 @@ mod tests {
     }
 
     #[test]
+    fn batch4_response_respects_default_address_flags() {
+        let parts = setup();
+        let text = "ip:fd00::1 240e:1:2:3:4:5:6:: MAC:aa:bb:cc:dd:ee:ff";
+        let defaults = crate::config::default_builtin_rules();
+        assert!(
+            scan_response_pii(text, "r", &parts.1, &defaults, false, Default::default()).is_empty()
+        );
+
+        let mut enabled = defaults;
+        for label in ["IPV6_PRIVATE", "IPV6_PUBLIC", "MAC"] {
+            enabled.insert(label.into(), true);
+        }
+        let hits = scan_response_pii(text, "r", &parts.1, &enabled, false, Default::default());
+        assert_eq!(
+            hits.iter()
+                .map(|hit| hit.label.as_str())
+                .collect::<Vec<_>>(),
+            ["IPV6_PRIVATE", "IPV6_PUBLIC", "MAC"]
+        );
+    }
+
+    #[test]
     fn response_scan_large_cjk_does_not_panic() {
         let parts = setup();
         // 525000 字节 > 512KiB，且 524288 % 3 = 2 → 旧实现切片落在汉字中间。
@@ -1310,6 +1952,263 @@ mod tests {
             Default::default(),
         );
         assert!(found.is_empty());
+    }
+
+    #[test]
+    fn review_mixed_addresses_independent_flags() {
+        let parts = setup();
+        let mut flags = crate::config::default_builtin_rules();
+        for label in ["IPV6_PRIVATE", "IPV6_PUBLIC", "IP_INTERNAL"] {
+            flags.insert(label.into(), true);
+        }
+        for text in [
+            "240e::10.0.0.1 fd00::10.0.0.2",
+            "fd00::10.0.0.2 240e::10.0.0.1",
+        ] {
+            let hits = scan_response_pii(text, "r", &parts.1, &flags, false, Default::default());
+            assert_eq!(hits.len(), 2);
+            assert!(hits.iter().all(|item| item.label.starts_with("IPV6_")));
+        }
+    }
+
+    #[test]
+    fn review_mixed_address_flag_matrix() {
+        let parts = setup();
+        let labels = [
+            "IPV6_PRIVATE",
+            "IPV6_PUBLIC",
+            "IP_PRIVATE",
+            "IP_INTERNAL",
+            "IP_PUBLIC",
+        ];
+        let cases = [
+            ("240e::10.0.0.1", "IPV6_PUBLIC", "IP_INTERNAL"),
+            ("fd00::192.168.1.2", "IPV6_PRIVATE", "IP_PRIVATE"),
+            ("240e::123.57.89.10", "IPV6_PUBLIC", "IP_PUBLIC"),
+            ("fd00::10.0.0.3", "IPV6_PRIVATE", "IP_INTERNAL"),
+        ];
+        let text = cases.iter().map(|c| c.0).collect::<Vec<_>>().join(" ");
+        for bits in 0..(1 << labels.len()) {
+            let mut flags = crate::config::default_builtin_rules();
+            for (index, label) in labels.iter().enumerate() {
+                flags.insert(label.to_string(), bits & (1 << index) != 0);
+            }
+            let mut expected = Vec::new();
+            for (full, parent, child) in cases {
+                if flags[parent] {
+                    expected.push((parent, full));
+                } else if flags[child] {
+                    expected.push((child, full.rsplit_once(':').unwrap().1));
+                }
+            }
+            let hits = scan_response_pii(&text, "r", &parts.1, &flags, false, Default::default());
+            let mut actual = hits
+                .iter()
+                .map(|hit| (hit.label.as_str(), hit.original.as_str()))
+                .collect::<Vec<_>>();
+            actual.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(actual, expected, "flags={bits:05b}");
+        }
+    }
+
+    #[test]
+    fn review_partial_children_known() {
+        for (label, value, suffix) in [
+            ("PHONE", "+86 13812345678", "@example.com"),
+            ("CARD", "4111 1111 1111 1111", "@example.com"),
+            ("LANDLINE", "010 20000000", "@example.com"),
+            ("IBAN", "GB82 WEST 1234 5698 7654 32", "@example.com"),
+            ("IP_INTERNAL", "10.1.2.3", ""),
+        ] {
+            let text = if label == "IP_INTERNAL" {
+                format!("fd00::{value}")
+            } else {
+                format!("{value}{suffix}")
+            };
+            let parts = setup();
+            let scan = |s: &str| {
+                scan_response_pii(
+                    s,
+                    "r",
+                    &parts.1,
+                    &parts.0.mask.builtin_rules,
+                    false,
+                    Default::default(),
+                )
+            };
+            let hits = scan(&text);
+            assert_eq!(hits.len(), 1);
+            let parent = if label == "IP_INTERNAL" {
+                "IPV6_PRIVATE"
+            } else {
+                "EMAIL"
+            };
+            assert_eq!(hits[0].label, parent);
+            assert_eq!(hits[0].original, text);
+            assert_eq!(hits[0].length, text.len());
+            mask_and_register(&parts, &text);
+            assert!(scan(&text).is_empty());
+            let hits = scan(&format!("{text} {value}"));
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].label, label);
+            assert_eq!(hits[0].original, value);
+        }
+    }
+
+    #[test]
+    fn batch2_nested_known() {
+        for (label, value) in [
+            ("CARD", "4111111111111111"),
+            ("IBAN", "GB82WEST12345698765432"),
+            ("LANDLINE", "010-20000000"),
+        ] {
+            let mail = format!("{value}@example.com");
+            let mut parts = setup();
+            parts.0.mask.builtin_rules.insert(label.into(), true);
+            let scan = |text: &str| {
+                scan_response_pii(
+                    text,
+                    "r",
+                    &parts.1,
+                    &parts.0.mask.builtin_rules,
+                    false,
+                    Default::default(),
+                )
+            };
+            assert!(mask_and_register(&parts, &mail).starts_with("{{EMAIL_"));
+            assert!(scan(&mail).is_empty());
+            let independent = scan(&format!("{mail} {value}"));
+            assert_eq!(independent.len(), 1);
+            assert_eq!(independent[0].label, label);
+        }
+    }
+
+    #[test]
+    fn batch2_prefix_default() {
+        let parts = setup();
+        let text = format!(
+            "{}{}",
+            crate::mask::engine::default_secret_prefixes()[0],
+            "SAMPLE0".repeat(4)
+        );
+        let scan = || {
+            scan_response_pii(
+                &text,
+                "r",
+                &parts.1,
+                &parts.0.mask.builtin_rules,
+                false,
+                Default::default(),
+            )
+        };
+        let hits = scan();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].label, "API_KEY");
+        assert!(hits[0].original.is_empty());
+        mask_and_register(&parts, &text);
+        assert!(scan().is_empty());
+    }
+
+    #[test]
+    fn batch2_overlapping_prefixes() {
+        for prefixes in [["demo", "demo-"], ["demo-", "demo"]] {
+            let mut parts = setup();
+            parts.0.mask.secret_prefixes = prefixes.map(String::from).to_vec();
+            let text = format!("demo-{}", "a".repeat(19));
+            let cfg = &parts.0.mask;
+            assert!(scan_response_with_prefixes(
+                &text,
+                "r",
+                &parts.1,
+                &cfg.builtin_rules,
+                false,
+                Default::default(),
+                &cfg.secret_prefixes
+            )
+            .is_empty());
+            assert_eq!(mask_and_register(&parts, &text), text);
+        }
+        for prefixes in [["demo", "demo12345678."], ["demo12345678.", "demo"]] {
+            let mut parts = setup();
+            parts.0.mask.secret_prefixes = prefixes.map(String::from).to_vec();
+            let text = format!("demo12345678.{}", "a".repeat(8));
+            let cfg = &parts.0.mask;
+            assert!(scan_response_with_prefixes(
+                &text,
+                "r",
+                &parts.1,
+                &cfg.builtin_rules,
+                false,
+                Default::default(),
+                &cfg.secret_prefixes
+            )
+            .is_empty());
+            assert_eq!(mask_and_register(&parts, &text), text);
+        }
+    }
+
+    #[test]
+    fn batch2_custom_prefix_and_limit() {
+        let (cfg, store, _) = setup();
+        let mut flags = cfg.mask.builtin_rules;
+        let prefixes = vec!["demo-".to_string()];
+        let text = (0..12)
+            .map(|n| format!("demo-sample0000{n}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let scan = |flags: &std::collections::BTreeMap<String, bool>, prefixes: &[String]| {
+            scan_response_with_prefixes(
+                &text,
+                "r",
+                &store,
+                flags,
+                false,
+                Default::default(),
+                prefixes,
+            )
+        };
+        assert_eq!(scan(&flags, &prefixes).len(), 10);
+        assert!(scan(&flags, &[]).is_empty());
+        flags.insert("API_KEY".into(), false);
+        assert!(scan(&flags, &prefixes).is_empty());
+    }
+
+    #[test]
+    fn batch3_known_grouped_iban() {
+        let parts = setup();
+        let iban = "DE95 4111 1111 1111 1111 00";
+        mask_and_register(&parts, iban);
+        let scan = |text: &str| {
+            scan_response_pii(
+                text,
+                "r",
+                &parts.1,
+                &parts.0.mask.builtin_rules,
+                false,
+                Default::default(),
+            )
+        };
+        assert!(scan(iban).is_empty());
+        let independent = scan(&format!("{iban} 4111 1111 1111 1111"));
+        assert_eq!(independent.len(), 1);
+        assert_eq!(independent[0].label, "CARD");
+    }
+
+    #[test]
+    fn review_response_groups_card_and_prefers_whole_email() {
+        let (cfg, store, _) = setup();
+        let findings = scan_response_pii(
+            "13812345678@example.com 4111 1111 1111 1111 2026",
+            "r",
+            &store,
+            &cfg.mask.builtin_rules,
+            false,
+            Default::default(),
+        );
+        let labels: Vec<_> = findings.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(labels, ["EMAIL", "CARD"]);
+        assert_eq!(findings[1].length, 19);
     }
 
     #[test]

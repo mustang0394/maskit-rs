@@ -178,6 +178,10 @@ pub async fn proxy_root(state: SharedState) -> Response {
 }
 
 pub async fn handler(State(state): State<SharedState>, req: Request) -> Response {
+    super::tracking::run(state, req).await
+}
+
+pub(super) async fn dispatch(state: SharedState, req: Request) -> Response {
     let (mut parts, body) = req.into_parts();
     let method = parts.method.clone();
     let method_str = method.as_str().to_string();
@@ -1045,6 +1049,7 @@ async fn forward_inner(
             );
         }
     };
+    super::tracking::upstream_send();
     let send_t0 = std::time::Instant::now();
     match upstream.send(req).await {
         Ok(resp) => {
@@ -1060,6 +1065,10 @@ async fn forward_inner(
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .to_string();
+            super::tracking::upstream_headers(
+                status.as_u16(),
+                super::response::is_streaming_response(&ct),
+            );
             let enc = resp_ref
                 .headers()
                 .get("content-encoding")

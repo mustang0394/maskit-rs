@@ -12,10 +12,9 @@
   function applyTheme(theme, persist) {
     document.documentElement.setAttribute('data-theme', theme);
     if (persist !== false) localStorage.setItem(LS_THEME, theme);
-    const icon = document.getElementById('themeIcon');
-    if (icon) icon.textContent = theme === 'dark' ? '☀' : '☾';
     const btn = document.getElementById('themeToggle');
     if (btn) btn.title = theme === 'dark' ? '切换到浅色主题' : '切换到深色主题';
+    btn?.setAttribute('aria-label', btn.title);
   }
   /* 无用户选择时跟随系统主题（不固化），有选择则沿用 */
   const savedTheme = localStorage.getItem(LS_THEME);
@@ -33,12 +32,6 @@
     const d = new Date(ts * 1000);
     const p = n => String(n).padStart(2, '0');
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
-  }
-  function fmtTime(ts) {
-    if (!ts) return '';
-    const d = new Date(ts * 1000);
-    const p = n => String(n).padStart(2, '0');
-    return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
   }
   function fmtBytes(n) {
     if (!n) return '';
@@ -200,7 +193,7 @@
       if (!res.ok) {
         let msg = res.status + ' ' + res.statusText;
         try { const j = await res.json(); msg = j.error || msg; } catch (e) {}
-        throw new Error(msg);
+        throw Object.assign(new Error(msg), { status: res.status });
       }
       return res.json();
     } catch (e) {
@@ -223,6 +216,12 @@
   function showLogin(errMsg) {
     $('loginScreen').hidden = false;
     $('app').hidden = true;
+    settingsDirty = allowDirty = false;
+    settingsRevision++;
+    $('panelToken').type = 'password';
+    $('btnToggleToken').textContent = '显示';
+    $('btnToggleToken').setAttribute('aria-label', '显示令牌');
+    $('saveMsg').classList.remove('dirty');
     $('loginError').hidden = !errMsg;
     if (errMsg) $('loginError').textContent = errMsg;
     setTimeout(() => $('tokenInput').focus(), 50);
@@ -230,7 +229,9 @@
   function enterApp() {
     $('loginScreen').hidden = true;
     $('app').hidden = false;
-    loadDashboard().catch(e => toast(e.message, true));
+    const page = hashPage() || 'dashboard';
+    if (page !== 'dashboard') loadDashboard().catch(e => toast(e.message, true));
+    switchPage(page);
   }
 
   $('loginForm').addEventListener('submit', async (ev) => {
@@ -282,9 +283,26 @@
     } catch (e) { return ''; }
   }
 
+  function setMenu(open) {
+    $('sidebar').classList.toggle('open', open);
+    $('navToggle').setAttribute('aria-expanded', String(open));
+  }
+  $('navToggle').addEventListener('click', () => {
+    setMenu($('navToggle').getAttribute('aria-expanded') !== 'true');
+  });
+  window.addEventListener('keydown', ev => {
+    if (ev.key === 'Escape' && $('navToggle').getAttribute('aria-expanded') === 'true') {
+      setMenu(false); $('navToggle').focus();
+    }
+  });
+
   function switchPage(name) {
     if (!PAGES.includes(name)) name = 'dashboard';
     currentPage = name;
+    setMenu(false);
+    $('page-logs').classList.remove('show-detail');
+    $('page-audit').classList.remove('show-detail');
+    window.scrollTo?.(0, 0);
     document.querySelectorAll('.tab').forEach(t => {
       const on = t.dataset.page === name;
       t.classList.toggle('active', on);
@@ -309,15 +327,39 @@
     if (p && p !== currentPage) switchPage(p);
   });
   /* ==================== 概览 ==================== */
+  let dashboardRequest = 0;
   async function loadDashboard() {
-    const [status, today] = await Promise.all([api('/status'), api('/stats/today')]);
+    const request = ++dashboardRequest;
+    let status, today;
+    try {
+      [status, today] = await Promise.all([api('/status'), api('/stats/today')]);
+    } catch (err) {
+      if (request !== dashboardRequest) return;
+      $('gateway').className = 'panel gateway issue';
+      $('gatewayState').textContent = '无法获取网关状态';
+      $('gatewayNote').textContent = '统计可能已过期，稍后将自动重试。';
+      $('topStatus').className = 'status bad';
+      $('topStatus').textContent = '状态未知';
+      $('btnPause').hidden = $('btnResume').hidden = true;
+      throw err;
+    }
+    if (request !== dashboardRequest) return;
+    const paused = !!status.paused;
+    const issue = paused || !status.upstream_target;
+    $('gateway').className = 'panel gateway ' + (issue ? 'issue' : 'ready');
+    $('gatewayState').textContent = paused ? '脱敏已暂停' : status.upstream_target ? '脱敏已启用' : '尚未配置上游';
+    $('gatewayNote').textContent = paused ? '请求将直接透传，敏感信息不会被替换。'
+      : status.upstream_target ? '按当前规则处理请求，告警放行的内容将保留原文。' : '请前往设置填写上游目标地址。';
+    $('btnPause').hidden = paused;
+    $('btnResume').hidden = !paused;
+    $('updatedAt').textContent = '更新于 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
     const c = status.counters || {};
     $('statCards').innerHTML = [
-      ['请求总数', c.requests], ['已脱敏', c.masked], ['已还原', c.restored],
-      ['已阻断', c.blocked], ['透传', c.bypassed], ['错误', c.errors],
-      ['今日 token', today.tokens_total],
-    ].map(([k, v]) =>
-      `<div class="card"><div class="v">${v == null ? 0 : esc(v)}</div><div class="k">${esc(k)}</div></div>`).join('');
+      ['请求总数', c.requests, 'pulse'], ['已脱敏', c.masked, 'shield'], ['已还原', c.restored, 'return'],
+      ['已阻断', c.blocked, 'stop'], ['透传', c.bypassed, 'arrow'], ['错误', c.errors, 'alert'],
+    ].map(([k, v, icon]) =>
+      `<div class="card"><div class="k"><svg class="ico" aria-hidden="true"><use href="#i-${icon}"/></svg>${k}</div>
+       <div class="v">${Number(v ?? 0).toLocaleString('zh-CN')}</div></div>`).join('');
 
     $('statusTable').innerHTML = [
       ['监听', status.bind + ':' + status.port],
@@ -338,15 +380,16 @@
     }
 
     const el = $('topStatus');
-    el.textContent = (status.paused ? '已暂停脱敏 · ' : '') +
-      (status.upstream_target ? '上游已配置' : '未配置上游');
-    el.className = 'status ' + (status.upstream_target ? 'ok' : 'bad');
+    el.textContent = paused ? '脱敏已暂停' : status.upstream_target ? '脱敏已启用' : '未配置上游';
+    el.className = 'status ' + (issue ? 'bad' : 'ok');
   }
   loaders.dashboard = loadDashboard;
 
-  $('btnPause').addEventListener('click', () =>
+  $('btnPause').addEventListener('click', () => {
+    if (!confirm('暂停后，请求将直接透传，可能包含敏感原文。确定暂停脱敏？')) return;
     api('/proxy/pause', { method: 'POST' }).then(() => { toast('已暂停脱敏（纯透传）'); return loadDashboard(); })
-       .catch(e => toast(e.message, true)));
+       .catch(e => toast(e.message, true));
+  });
   $('btnResume').addEventListener('click', () =>
     api('/proxy/resume', { method: 'POST' }).then(() => { toast('已恢复脱敏'); return loadDashboard(); })
        .catch(e => toast(e.message, true)));
@@ -419,43 +462,68 @@
     $('ruleSummary').textContent = `已开启 ${n} / ${keys.length}`;
   }
 
+  const ruleGroups = [
+    ['身份与联系方式', ['EMAIL','IDCARD','HKID','LANDLINE','PHONE','PLATE','USCC']],
+    ['凭据与密钥', ['API_KEY','ACCESS_KEY','CONNSTR','JWT','PRIVATE_KEY','SECRET','SSH_PUBKEY','TG_BOT_TOKEN','TOKEN']],
+    ['网络地址', ['IP_INTERNAL','IP_PRIVATE','IP_PUBLIC','IPV6_PRIVATE','IPV6_PUBLIC','MAC']],
+    ['金融信息', ['CARD','IBAN']],
+  ];
+  let allowDirty = false;
+  $('allowValues').addEventListener('input', () => {
+    allowDirty = true;
+    $('allowSummary').textContent = '白名单有未保存的更改';
+  });
+
   async function loadRules() {
     const cfg = await api('/config');
     const rules = cfg.mask.builtin_rules || {};
     const actions = cfg.mask.rule_actions || {};
     const keys = Object.keys(rules).sort();
 
-    $('ruleToggles').innerHTML = keys.map(k => {
+    function ruleRow(k) {
       const name = RULE_LABELS[k] || k;
       const action = actions[k] || 'mask';
-      return `<label class="rule-item ${rules[k] ? 'on' : ''}" title="${esc(name)}（${esc(k)}）">
+      return `<div class="rule-item ${rules[k] ? 'on' : ''}" title="${esc(name)}（${esc(k)}）">
+        <label class="rule-main">
         <input type="checkbox" data-rule="${esc(k)}" ${rules[k] ? 'checked' : ''}/>
         <span class="rule-text">
           <span class="rule-name">${esc(name)}</span>
           <span class="rule-key">${esc(k)}</span>
         </span>
+        </label>
         <select class="rule-select ${action === 'warn' ? 'warn' : action === 'block' ? 'block' : ''}"
-          data-action="${esc(k)}" title="处置方式">
+          data-action="${esc(k)}" aria-label="${esc(name)}处置方式" title="处置方式">
           <option value="mask" ${action === 'mask' ? 'selected' : ''}>脱敏</option>
-          <option value="warn" ${action === 'warn' ? 'selected' : ''}>告警（明文上行）</option>
+          <option value="warn" ${action === 'warn' ? 'selected' : ''}>告警</option>
           <option value="block" ${action === 'block' ? 'selected' : ''}>阻断</option>
         </select>
-      </label>`;
+      </div>`;
+    }
+    const known = new Set(ruleGroups.flatMap(([, group]) => group));
+    const groups = [...ruleGroups, ['其他', keys.filter(k => !known.has(k))]];
+    $('ruleToggles').innerHTML = groups.map(([title, group]) => {
+      const rows = group.filter(k => keys.includes(k));
+      return rows.length ? `<section class="rule-group"><h3>${title}</h3><div class="rule-grid">${rows.map(ruleRow).join('')}</div></section>` : '';
     }).join('');
     renderRuleSummary(rules);
-    const vals = cfg.mask.allow_values || [];
-    $('allowValues').value = vals.join('\n');
-    $('allowSummary').textContent = `已配置 ${vals.length} / 200 条`;
+    if (!allowDirty) {
+      const vals = cfg.mask.allow_values || [];
+      $('allowValues').value = vals.join('\n');
+      $('allowSummary').textContent = `已配置 ${vals.length} / 200 条`;
+    }
     await loadWords(cfg);
     renderPrefixes(cfg);
   }
   loaders.rules = loadRules;
 
   $('btnSaveAllow').addEventListener('click', async () => {
-    const values = $('allowValues').value.split('\n').map(v => v.trim()).filter(Boolean);
+    const draft = $('allowValues').value;
+    const values = draft.split('\n').map(v => v.trim()).filter(Boolean);
     if (values.length > 200) { toast('白名单最多 200 条', true); return; }
     try {
       const cfg = await patch(['mask', 'allow_values'], values);
+      if ($('allowValues').value !== draft) return;
+      allowDirty = false;
       $('allowValues').value = (cfg.mask.allow_values || []).join('\n');
       $('allowSummary').textContent = `已配置 ${(cfg.mask.allow_values || []).length} / 200 条`;
       toast('白名单已保存');
@@ -985,6 +1053,7 @@
 
   /* ==================== 日志（主从双栏） ==================== */
   const log = {
+    requests: true, section: 'overview',
     type: '', q: '', limit: 100,
     total: null, totalExact: true, hasMore: false,
     // keyset 分页：cursor = 本页的 before_id（首页为 null）；stack 存上一页的 cursor；
@@ -1002,6 +1071,26 @@
   // 置为未勾选 —— 于是点击「自动刷新」的流程是：浏览器先勾上 → change 事件
   // → startLogAuto → stopLogAuto → **当场又被取消勾选**。表现就是
   // 「这个 checkbox 怎么点都勾不上」（而定时器其实已经跑起来了，状态与 UI 不一致）。
+  // 窄屏单独展示详情，返回时恢复用户的滚动位置和键盘焦点。
+  const compactView = matchMedia('(max-width: 920px)');
+  const listOffsets = {};
+  function viewDetail(key, open) {
+    const page = $(key === 'log' ? 'page-logs' : 'page-audit');
+    if (!compactView.matches) return;
+    if (open) listOffsets[key] = window.scrollY;
+    page.classList.toggle('show-detail', open);
+    if (open) {
+      $(key + 'Back').focus({ preventScroll: true });
+      window.scrollTo(0, 0);
+    } else {
+      $(key + 'List').querySelector('.active')?.focus({ preventScroll: true });
+      window.scrollTo(0, listOffsets[key] || 0);
+    }
+  }
+  for (const key of ['log', 'audit']) {
+    $(key + 'Back').addEventListener('click', () => viewDetail(key, false));
+  }
+
   function clearLogTimer() {
     if (log.timer) { clearInterval(log.timer); log.timer = null; }
     log.auto = false;
@@ -1039,7 +1128,7 @@
     if (log.total == null) {
       // 有筛选：后端不做精确 COUNT（省一次全表扫），只给下界。
       txt = log.dbCount
-        ? `第 ${page} 页 · 本页 ${log.dbCount} 条（筛选时不做精确统计）`
+        ? `第 ${page} 页 · 本页 ${log.dbCount} 条`
         : `第 ${page} 页 · 无更多结果`;
     } else {
       const pages = Math.max(1, Math.ceil(log.total / log.limit));
@@ -1047,7 +1136,84 @@
     }
     $('logMeta').textContent = txt
       + (log.pendingCount ? ` · 未落盘 ${log.pendingCount} 条` : '')
-      + (log.auto ? ' · 自动刷新中' : '');
+      + (log.auto ? (log.q.trim() ? ' · 搜索时暂停刷新' : ' · 自动刷新中') : '');
+  }
+
+  const requestStates = { processing: '处理中', streaming: '响应中', completed: '已完成', failed: '失败',
+    interrupted: '已中断', blocked: '已阻断', incomplete: '不完整' };
+  const pendingRequest = r => r.state === 'processing' || r.state === 'streaming';
+  const tokens = n => Number.isFinite(n) ? n.toLocaleString('zh-CN') : '—';
+  const compactTokens = n => n >= 1000 ? (n / 1000).toFixed(1) + 'K' : tokens(n);
+  const latency = n => n == null ? '—' : n >= 1000 ? (n / 1000).toFixed(2) + 's' : fmtMs(n);
+
+  function requestStatus(r) {
+    const bad = r.http_status >= 400 || ['failed', 'interrupted', 'blocked'].includes(r.state);
+    const tone = bad ? 'error' : pendingRequest(r) ? 'pending' : r.state === 'completed' ? 'ok' : '';
+    const code = r.http_status ? esc(r.http_status) + ' ' : '';
+    return `<span class="req-status ${tone}">${code}${esc(requestStates[r.state] || r.state)}</span>`;
+  }
+
+  function cacheStats(r) {
+    const u = r.usage || {};
+    if (u.incomplete) return { label: '采集不完整' };
+    const input = u.input_tokens, read = u.cache_read_tokens, write = u.cache_write_tokens;
+    const rate = u.cache_hit_rate ?? (input > 0 && read != null ? read / input : null);
+    if (u.invalid || (rate != null && (!Number.isFinite(rate) || rate < 0 || rate > 1))
+        || [input, read, write, u.cache_miss_tokens].some(n => n != null && (!Number.isFinite(n) || n < 0))
+        || (input != null && read != null && (read + (write ?? 0) > input
+          || (u.cache_miss_tokens != null && read + u.cache_miss_tokens !== input)))) {
+      return { label: '数据异常' };
+    }
+    if (input === 0) return { label: '不适用' };
+    if (rate == null) return { label: pendingRequest(r) ? '等待响应' : r.state === 'incomplete' || r.request_id?.startsWith('legacy-') ? '未采集' : '未提供' };
+    return { rate, label: (rate * 100).toFixed(1) + '%' };
+  }
+
+  function requestRowHtml(r) {
+    const u = r.usage || {};
+    const stats = cacheStats(r);
+    const facts = [r.action === 'MASK' ? `脱敏 ${tokens(r.mask_count)} · 还原 ${tokens(r.restore_count)}` : esc(r.action),
+      r.stream ? '流式' : '', r.unresolved_count ? `未还原 ${tokens(r.unresolved_count)}` : '',
+      r.warning_count ? `告警 ${tokens(r.warning_count)}` : ''].filter(Boolean);
+    return `<button class="lrow ${r.id === log.sel ? 'active' : ''}" data-log-id="${esc(r.id)}" aria-current="${r.id === log.sel}">
+      <span class="lrow-top">${requestStatus(r)}<span class="lrow-model">${esc(r.model || r.protocol)}</span>
+        <span class="lrow-time">${fmtTs(r.started_at).slice(5)}</span></span>
+      <span class="lrow-path">${esc(r.method)} ${esc(r.path)}</span>
+      <span class="req-numbers"><span>↑ ${compactTokens(u.input_tokens)}</span><span>↓ ${compactTokens(u.output_tokens)}</span>
+        <span class="req-cache">缓存 ${stats.rate == null ? '—' : stats.label}</span><span>${latency(r.duration_ms)}</span></span>
+      <span class="req-facts ${r.warning_count || r.unresolved_count ? 'lrow-flag' : ''}">${facts.join(' · ')}</span>
+    </button>`;
+  }
+
+  function usageHtml(r) {
+    const u = r.usage || {};
+    const stats = cacheStats(r);
+    const read = u.cache_read_tokens, write = u.cache_write_tokens, input = u.input_tokens;
+    const legend = [];
+    let bar = '';
+    if (stats.rate != null && input > 0 && read != null) {
+      const remainder = input - read - (write ?? 0);
+      const segments = [['read', '缓存读取', read], ['write', '缓存写入', write],
+        ['rest', write == null ? '未命中' : '其他输入', remainder]];
+      for (const [key, label, count] of segments) {
+        if (count == null) continue;
+        bar += `<i class="${key}" style="width:${count / input * 100}%"></i>`;
+        legend.push(`<span><i class="${key}"></i>${label} ${tokens(count)}</span>`);
+      }
+    } else {
+      if (read != null) legend.push(`<span>缓存读取 ${tokens(read)}</span>`);
+      if (write != null) legend.push(`<span>缓存写入 ${tokens(write)}</span>`);
+      if (u.cache_miss_tokens != null) legend.push(`<span>未命中 ${tokens(u.cache_miss_tokens)}</span>`);
+    }
+    return `<div class="req-usage">
+      <div class="req-totals"><div>Token 用量<strong>${tokens(u.total_tokens)}</strong></div>
+        <div title="上游缓存读取 Token ÷ 总输入 Token">缓存命中率<strong class="req-cache">${stats.label}</strong></div>
+      </div>
+      ${bar ? `<div class="cache-bar" aria-hidden="true">${bar}</div>` : ''}
+      <div class="req-legend">${legend.join('')}</div>
+      <div class="req-legend"><span>输入 ${tokens(input)}</span><span>输出 ${tokens(u.output_tokens)}</span>
+        <span>推理 ${tokens(u.reasoning_tokens)}</span></div>
+    </div>`;
   }
 
   function logRowHtml(e) {
@@ -1055,31 +1221,33 @@
     // 列表只拿摘要字段：没有 dialog / items / request_headers，
     // 所以这里用 item_count / header_count 代替原来的 .length。
     const meta = [];
+    const flags = [];
     if (e.count) meta.push(`脱敏 ${e.count}`);
     if (e.restored) meta.push(`还原 ${e.restored}`);
-    if (e.unresolved) meta.push(`<span class="lrow-flag">未还原 ${e.unresolved}</span>`);
-    if (e.warned) meta.push(`<span class="lrow-flag">告警放行 ${e.warned}</span>`);
+    if (e.unresolved) flags.push(`未还原 ${e.unresolved}`);
+    if (e.warned) flags.push(`告警放行 ${e.warned}`);
     if (e.item_count) meta.push(`明细 ${e.item_count}`);
     if (e.header_count) meta.push(`头 ${e.header_count}`);
-    if (e.status >= 400) meta.push(`HTTP ${e.status}`);
-    if (e.reason) meta.push(esc(e.reason));
-    if (e.unknown_shape) meta.push('<span class="lrow-flag">未知形态</span>');
+    if (e.status >= 400) flags.push(`HTTP ${e.status}`);
+    if (e.unknown_shape) flags.push('未知形态');
     if (e.stream_mode) {
       const actual = e.stream_actual || 'whole';
-      meta.push(actual !== e.stream_mode
-        ? `<span class="lrow-flag">流式不符(${esc(e.stream_mode)}→${esc(actual)})</span>`
-        : esc(e.stream_mode));
+      if (actual !== e.stream_mode) flags.push(`流式不符(${e.stream_mode}→${actual})`);
+      else meta.push(esc(e.stream_mode));
     }
+    if (e.reason) meta.unshift(esc(e.reason));
     return `<button class="lrow ${log.sel === e.id ? 'active' : ''}" data-log-id="${e.id}"
               aria-current="${log.sel === e.id ? 'true' : 'false'}">
-        <span class="lrow-line1">
-          <span class="lrow-time">${esc(fmtTime(e.ts))}</span>
+        <span class="lrow-top">
           <span class="badge ${esc(t)}">${esc(t)}</span>
-          <span class="lrow-path">${esc(e.method || '')} ${esc(e.path || '')}</span>
-          ${e.mask_ms != null ? `<span class="lrow-ms">${esc(fmtMs(e.mask_ms))}</span>` : ''}
+          <span class="lrow-model">${esc(e.model || e.protocol || '')}</span>
+          <span class="lrow-time">${esc(fmtTs(e.ts).slice(5))}</span>
         </span>
+        <span class="lrow-path">${esc(e.method || '')} ${esc(e.path || '')}</span>
+        ${flags.length ? `<span class="lrow-flag">${esc(flags.join(' · '))}</span>` : ''}
         <span class="lrow-line2">
-          ${meta.length ? `<span>${meta.join(' · ')}</span>` : '<span>—</span>'}
+          <span>${meta.join(' · ') || '—'}</span>
+          ${e.mask_ms != null ? `<span class="lrow-ms">脱敏 ${esc(fmtMs(e.mask_ms))}</span>` : ''}
           <span class="lrow-id">#${esc(e.id)}</span>
         </span>
       </button>`;
@@ -1092,64 +1260,27 @@
    * 浏览器卡死（这正是本轮重构要解决的问题）。这里只根据 `trace_available`
    * 决定是否显示「导出完整报文」按钮，正文走 /logs/trace/download 下载。
    */
-  function logDetailHtml(e) {
-    const type = String(e.type || '');
+  function dialogHtml(e, paired = false) {
+    const response = e.type === 'RESTORE';
     const items = e.items || [];
-    const headers = e.request_headers || [];
     const needles = items.map(it => it.original).filter(Boolean);
     const parts = [];
-
-    const statusCls = e.status >= 400 ? 'bad' : '';
-    parts.push(`<header class="d-head">
-      <div class="d-head-main">
-        <span class="badge ${esc(type)}">${esc(type)}</span>
-        <span class="d-method">${esc(e.method || '')}</span>
-        <span class="d-path mono">${esc(e.path || '')}</span>
-        ${e.status ? `<span class="d-status ${statusCls}">${esc(e.status)}</span>` : ''}
-      </div>
-      <div class="d-head-sub">${esc(fmtTs(e.ts))}${e.protocol ? ' · ' + esc(e.protocol) : ''}${e.model ? ' · ' + esc(e.model) : ''}</div>
-    </header>`);
-
-    // 指标 chips：原来是一组散碎的 label/value 网格，读不出重点
-    const chips = [];
-    const addChip = (label, val, cls) => chips.push(
-      `<span class="d-chip ${cls || ''}"><b>${esc(val)}</b>${esc(label)}</span>`);
-    if (e.mask_ms != null) addChip(' 耗时', fmtMs(e.mask_ms));
-    if (e.first_byte_ms != null) addChip(' 首字节', fmtMs(e.first_byte_ms));
-    if (e.upstream_ms != null) addChip(' 上游', fmtMs(e.upstream_ms));
-    if (e.req_bytes) addChip(' 请求体', fmtBytes(e.req_bytes));
-    if (e.resp_bytes) addChip(' 响应体', fmtBytes(e.resp_bytes));
-    if (e.count) addChip(' 命中', e.count);
-    if (e.restored) addChip(' 还原', e.restored);
-    if (e.new_count || e.reused_count) addChip(' 新增/复用', (e.new_count || 0) + ' / ' + (e.reused_count || 0));
-    if (e.unresolved) addChip(' 未还原', e.unresolved, 'warn');
-    if (e.warned) addChip(' 告警放行', e.warned, 'warn');
-    // sid 是标签在前（值在前读起来像一堆哈希）
-    if (e.sid) chips.push(`<span class="d-chip">sid <b>${esc(e.sid)}</b></span>`);
-    if (chips.length) parts.push(`<div class="d-chips">${chips.join('')}</div>`);
-
-    // ── 对话对照（客户端原文 / 实际发给上游）──
     const orig = e.dialog || '';
     const up = e.masked_dialog || '';
-    if (up) {
-      parts.push(`<details class="d-sec" open>
-        <summary>对话对照<span class="pill">原文 / 发给上游</span></summary>
-        <div class="d-sec-body"><div class="cmp2">
-          <div class="cmp2-col">
-            <div class="cmp2-head"><span class="cmp2-title cmp2-title-orig">原文（客户端发出）</span></div>
-            <pre class="cmp2-pre">${highlight(orig, needles)}</pre>
-          </div>
-          <div class="cmp2-col">
-            <div class="cmp2-head"><span class="cmp2-title cmp2-title-up">发给上游（已脱敏）</span></div>
-            <pre class="cmp2-pre">${highlight(up, [])}</pre>
-          </div>
-        </div></div>
-      </details>`);
+    const title = response ? '↓ Response · 响应' : paired ? '↑ Request · 请求' : '对话对照';
+    const column = (name, text, hits, tone) => `<div class="cmp2-col">
+      <div class="cmp2-head"><span class="cmp2-title cmp2-title-${tone}">${name}</span></div>
+      <pre class="cmp2-pre">${text ? highlight(text, hits) : '未采集'}</pre></div>`;
+    if (up || paired || response) {
+      const columns = response
+        ? column('上游返回', up, [], 'up') + column('返回客户端（还原后）', orig, needles, 'back')
+        : column('原文（客户端发出）', orig, needles, 'orig') + column('发给上游（已脱敏）', up, [], 'up');
+      parts.push(`<details class="d-sec" open><summary>${title}</summary>
+        <div class="d-sec-body"><div class="cmp2">${columns}</div></div></details>`);
     } else if (orig) {
       // 老事件没有 masked_dialog：按命中明细推算，并如实标注
       const derived = deriveMasked(orig, items);
-      const title = type === 'MASK' ? '原文（客户端发出）'
-        : type === 'RESTORE' ? '助手回复（还原后）' : '正文';
+      const title = e.type === 'MASK' ? '原文（客户端发出）' : '正文';
       if (derived !== orig) {
         parts.push(`<details class="d-sec" open>
           <summary>对话正文<span class="pill">发给上游按命中明细推算</span></summary>
@@ -1177,7 +1308,11 @@
       parts.push('<div class="d-note hint">上方为对话摘要（抽取对话文本后超过上限即截断）；'
         + '完整字节请用下方「导出完整报文」。</div>');
     }
+    return parts.join('');
+  }
 
+  function itemHtml(items, title) {
+    const parts = [];
     // ── 命中明细 ──
     if (items.length) {
       const rows = items.map(it => {
@@ -1187,6 +1322,7 @@
               ? `<span class="item-redacted hint" title="凭据类不存明文，只留打码预览与 sha256 摘要">${esc(it.preview)}</span>`
               : '<span class="hint">—</span>');
         const meta = [
+          it.restored ? '已还原' : '',
           it.length ? esc(it.length) + ' 位' : '',
           it.digest ? 'sha256:' + esc(String(it.digest).slice(0, 12)) : '',
         ].filter(Boolean).join(' · ');
@@ -1198,7 +1334,7 @@
         </tr>`;
       }).join('');
       parts.push(`<details class="d-sec" open>
-        <summary>命中明细<span class="pill">${items.length}</span></summary>
+        <summary>${title}<span class="pill">${items.length}</span></summary>
         <div class="d-sec-body">
           <table class="cmp cmp-items"><thead><tr>
             <th>类型</th><th>原文</th><th>占位符</th><th>长度 / 摘要</th>
@@ -1206,7 +1342,11 @@
         </div>
       </details>`);
     }
+    return parts.join('');
+  }
 
+  function headersHtml(headers) {
+    const parts = [];
     // ── 请求头（默认折叠：内容长且多数时候用不到）──
     if (headers.length) {
       const credNames = ['authorization', 'proxy-authorization', 'cookie',
@@ -1238,6 +1378,90 @@
         </div>
       </details>`);
     }
+    return parts.join('');
+  }
+
+  const sections = { overview: '概览', request: '请求', response: '响应', hits: '命中明细', timeline: '时间线' };
+  function requestDetailHtml(data) {
+    const r = data.request;
+    const events = data.events || [];
+    const req = events.find(e => e.type === 'MASK');
+    const resp = events.find(e => e.type === 'RESTORE');
+    const headers = events.find(e => e.request_headers?.length)?.request_headers || [];
+    const metrics = [['总耗时', latency(r.duration_ms)], ['首字节', latency(r.first_byte_ms)],
+      ['脱敏耗时', latency(r.mask_ms)], ['请求体', fmtBytes(r.request_bytes) || '—'],
+      ['响应体', fmtBytes(r.response_bytes) || '—']];
+    if (r.stream && r.state === 'completed' && r.first_byte_ms != null && r.duration_ms > r.first_byte_ms && r.usage?.output_tokens > 0 && !r.usage.invalid) {
+      const rate = 1000 * r.usage.output_tokens / (r.duration_ms - r.first_byte_ms);
+      metrics.push(['输出速度', `${rate.toFixed(1)} t/s`]);
+    }
+    const notes = events.filter(e => ['BLOCK', 'ERR', 'SCANWARN', 'CMDHIT'].includes(e.type))
+      .map(e => e.message || e.reason || e.type);
+    if (r.unresolved_count) notes.push(`未还原 ${r.unresolved_count} 项`);
+    if (r.warning_count) notes.push(`告警 ${r.warning_count} 项`);
+    if (r.event_ids?.length > events.length) notes.push(events.length ? '部分事件已过期或未落盘' : '仅保留摘要，事件已过期或未落盘');
+    if (req?.warned_labels?.length) notes.push(`告警放行（原文已发给上游）：${req.warned_labels.join('、')}`);
+    if (resp?.unresolved_samples?.length) notes.push(`未还原占位符：${resp.unresolved_samples.join('、')}`);
+    const tabs = Object.entries(sections).map(([key, label]) =>
+      `<button data-section="${key}" aria-pressed="${log.section === key}">${label}</button>`).join('');
+    const panel = (key, content) => {
+      const visible = log.section === key || (log.section === 'overview' && ['request', 'response'].includes(key));
+      return `<div data-panel="${key}" ${visible ? '' : 'hidden'}>${content}</div>`;
+    };
+    const request = req ? dialogHtml(req, true) : emptyBox('未记录请求正文');
+    const response = resp ? dialogHtml(resp, true) : emptyBox(pendingRequest(r) ? '等待上游响应…' : '未记录响应正文');
+    const mapping = req && (req.new_count || req.reused_count)
+      ? `<p class="d-note hint">新增映射 ${tokens(req.new_count ?? 0)} 个 · 复用 ${tokens(req.reused_count ?? 0)} 次</p>`
+      : '';
+    const hits = events.filter(e => e.items?.length).map(e => itemHtml(e.items, esc(e.type) + ' · 命中明细')).join('');
+    const entries = events.map(e => ({ at: e.ts, label: `${e.type} ${e.message || e.reason || ''}` }));
+    for (const [ms, label] of [[r.upstream_send_ms, '发往上游'], [r.upstream_headers_ms, '收到上游响应头'], [r.first_byte_ms, '网关首块输出']]) {
+      if (Number.isFinite(ms) && !r.request_id?.startsWith('legacy-')) entries.push({ at: r.started_at + ms / 1000, label });
+    }
+    entries.sort((a, b) => a.at - b.at);
+    entries.unshift({at: r.started_at, label: '请求开始'});
+    if (r.finished_at) entries.push({at: r.finished_at, label: '请求结束'});
+    const timeline = entries.map(({ at, label }) => {
+      const ms = Math.max(0, (at - r.started_at) * 1000);
+      return `<li><time title="${esc(fmtTs(at))}">+${latency(ms)}</time>${esc(label)}</li>`;
+    }).join('');
+    return `<header class="d-head">
+      <div class="d-head-main">${requestStatus(r)} <span class="d-method">${esc(r.method)}</span>
+        <span class="d-path">${esc(r.path)}</span></div>
+      <div class="d-head-sub">${[r.model, r.protocol, r.stream ? '流式' : '非流式', fmtTs(r.started_at)].filter(Boolean).map(esc).join(' · ')}</div>
+    </header>
+    ${notes.length ? `<div class="d-note"><div class="note warn">${notes.map(esc).join(' · ')}</div></div>` : ''}
+    <div class="req-metrics">${metrics.map(([k, v]) => `<div>${k}<b>${esc(v)}</b></div>`).join('')}</div>
+    ${usageHtml(r)}
+    <div class="req-caption"><span>${esc(r.action)} · 脱敏 ${tokens(r.mask_count)} · 还原 ${tokens(r.restore_count)}</span>
+      <button class="btn btn-sm" data-copy-request title="${esc(r.request_id)}">复制请求 ID</button>
+      <span class="mono" data-request-id hidden>${esc(r.request_id)}</span></div>
+    <div class="segments req-sections" role="group" aria-label="请求详情分区">${tabs}</div>
+    ${panel('request', request + headersHtml(headers))}
+    ${panel('response', response)}
+    ${panel('hits', mapping + (hits || emptyBox('没有命中明细')))}
+    ${panel('timeline', `<ol class="req-timeline">${timeline}</ol><p class="d-note hint">相对请求开始的时间。流式输出速度按输出 Token 数除以首块输出至结束的时长计算。</p>`)}
+    <div class="d-actions">${data.trace_event_id != null
+      ? `<button class="btn btn-sm" data-trace-id="${esc(data.trace_event_id)}">导出完整报文</button>`
+      : '<span class="hint">当前没有可下载的完整报文</span>'}</div>`;
+  }
+
+  function logDetailHtml(e) {
+    const type = String(e.type || '');
+    const items = e.items || [];
+    const headers = e.request_headers || [];
+    const parts = [];
+
+    const statusCls = e.status >= 400 ? 'bad' : '';
+    parts.push(`<header class="d-head">
+      <div class="d-head-main">
+        <span class="badge ${esc(type)}">${esc(type)}</span>
+        <span class="d-method">${esc(e.method || '')}</span>
+        <span class="d-path mono">${esc(e.path || '')}</span>
+        ${e.status ? `<span class="d-status ${statusCls}">${esc(e.status)}</span>` : ''}
+      </div>
+      <div class="d-head-sub">${esc(fmtTs(e.ts))}${e.protocol ? ' · ' + esc(e.protocol) : ''}${e.model ? ' · ' + esc(e.model) : ''}</div>
+    </header>`);
 
     if ((e.warned_labels || []).length) {
       parts.push(`<div class="d-note"><div class="note warn">按 <code>warn</code> 放行（原文已发给上游）：<span class="mono">${e.warned_labels.map(esc).join('、')}</span></div></div>`);
@@ -1248,6 +1472,30 @@
     if (e.message || e.reason) {
       parts.push(`<div class="d-note"><div class="note warn">${esc(e.message || e.reason)}</div></div>`);
     }
+    if (e.unknown_shape) parts.push('<div class="d-note"><div class="note warn">未知形态</div></div>');
+    if (e.stream_mode && (e.stream_actual || 'whole') !== e.stream_mode) {
+      parts.push(`<div class="d-note"><div class="note warn">流式不符：${esc(e.stream_mode)} → ${esc(e.stream_actual || 'whole')}</div></div>`);
+    }
+
+    // 指标 chips：原来是一组散碎的 label/value 网格，读不出重点
+    const chips = [];
+    const addChip = (label, val, cls) => chips.push(
+      `<span class="d-chip ${cls || ''}"><b>${esc(val)}</b>${esc(label)}</span>`);
+    if (e.mask_ms != null) addChip(' 脱敏耗时', fmtMs(e.mask_ms));
+    if (e.first_byte_ms != null) addChip(' 首字节', fmtMs(e.first_byte_ms));
+    if (e.upstream_ms != null) addChip(' 上游', fmtMs(e.upstream_ms));
+    if (e.req_bytes) addChip(' 请求体', fmtBytes(e.req_bytes));
+    if (e.resp_bytes) addChip(' 响应体', fmtBytes(e.resp_bytes));
+    if (e.count) addChip(' 命中', e.count);
+    if (e.restored) addChip(' 还原', e.restored);
+    if (e.new_count || e.reused_count) addChip(' 新增/复用', (e.new_count || 0) + ' / ' + (e.reused_count || 0));
+    if (e.unresolved) addChip(' 未还原', e.unresolved, 'warn');
+    if (e.warned) addChip(' 告警放行', e.warned, 'warn');
+    // sid 是标签在前（值在前读起来像一堆哈希）
+    if (e.sid) chips.push(`<span class="d-chip">sid <b>${esc(e.sid)}</b></span>`);
+    if (chips.length) parts.push(`<div class="d-chips">${chips.join('')}</div>`);
+
+    parts.push(dialogHtml(e), itemHtml(items, '命中明细'), headersHtml(headers));
 
     // ── 完整报文：只能导出，不内联 ──
     parts.push(`<div class="d-actions">
@@ -1261,16 +1509,78 @@
     return parts.join('');
   }
 
+  const requestFields = ['state', 'model', 'protocol', 'stream', 'cache', 'masked', 'unresolved', 'warned', 'from', 'to'];
+  const requestField = key => $('request' + key[0].toUpperCase() + key.slice(1));
+  function requestParams(query = log.q) {
+    const params = [];
+    if (query.trim()) params.push('q=' + encodeURIComponent(query.trim()));
+    for (const key of requestFields) {
+      let value = requestField(key).value.trim();
+      if (!value) continue;
+      if (key === 'from' || key === 'to') value = Math.floor(new Date(value).getTime() / 1000);
+      params.push(key + '=' + encodeURIComponent(value));
+    }
+    return params.join('&');
+  }
+  function resetLogs() {
+    clearTimeout(logSearchTimer);
+    log.q = $('logSearch').value;
+    log.sel = null; log.cursor = null; log.stack = []; log.page = 1; log.reqId++;
+    log.hasMore = false; log.nextCursor = null;
+    detailRequest++;
+    $('logList').innerHTML = emptyBox('加载中…');
+    $('logDetail').innerHTML = '';
+    $('logMeta').textContent = '';
+    $('page-logs').classList.remove('show-detail');
+    const n = requestFields.slice(1).filter(k => requestField(k).value.trim()).length;
+    $('requestMore').textContent = n ? `筛选 (${n})` : '筛选';
+    return loadLogs({ target: { cursor: null, page: 1, stack: [] } }).catch(e => {
+      $('logList').innerHTML = emptyBox('加载失败，请刷新重试');
+      toast(e.message, true);
+    });
+  }
+  function switchLogView(requests) {
+    log.requests = requests; log.gen = null;
+    $('requestMode').setAttribute('aria-pressed', String(requests));
+    $('eventMode').setAttribute('aria-pressed', String(!requests));
+    $('requestState').hidden = $('requestMore').hidden = !requests;
+    $('requestFilters').hidden = true;
+    $('requestMore').setAttribute('aria-expanded', 'false');
+    $('logType').hidden = requests;
+    $('logSearch').placeholder = requests ? '搜索请求' : '搜索 路径 / 模型 / 原文 / 占位符';
+    $('logList').setAttribute('aria-label', requests ? '请求列表' : '事件列表');
+    return resetLogs();
+  }
+  $('requestMode').addEventListener('click', () => switchLogView(true));
+  $('eventMode').addEventListener('click', () => switchLogView(false));
+  $('requestMore').addEventListener('click', () => {
+    const panel = $('requestFilters');
+    panel.hidden = !panel.hidden;
+    $('requestMore').setAttribute('aria-expanded', String(!panel.hidden));
+  });
+  requestFields.forEach(k => requestField(k).addEventListener('change', resetLogs));
+  $('requestReset').addEventListener('click', () => {
+    requestFields.forEach(k => { requestField(k).value = ''; });
+    $('logSearch').value = '';
+    resetLogs();
+  });
+
   async function loadLogs(opts) {
     opts = opts || {};
     // 目标分页态：只在请求成功后提交，失败/竞态都不会把游标栈搞乱。
     const target = opts.target || { cursor: log.cursor, page: log.page, stack: log.stack };
     const q = log.q.trim();
-    const url = `/logs?limit=${log.limit}`
-      + (target.cursor == null ? '&offset=0' : `&before_id=${target.cursor}`)
-      + (log.gen != null ? `&gen=${log.gen}` : '')
-      + (log.type ? `&event_type=${encodeURIComponent(log.type)}` : '')
-      + (q ? `&q=${encodeURIComponent(q)}` : '');
+    const params = log.requests ? requestParams() : '';
+    const url = log.requests
+      ? `/requests?limit=${log.limit}`
+        + (target.cursor == null ? '' : `&before_id=${target.cursor}`)
+        + (log.gen != null ? `&gen=${log.gen}` : '')
+        + (params ? '&' + params : '')
+      : `/logs?limit=${log.limit}`
+        + (target.cursor == null ? '&offset=0' : `&before_id=${target.cursor}`)
+        + (log.gen != null ? `&gen=${log.gen}` : '')
+        + (log.type ? `&event_type=${encodeURIComponent(log.type)}` : '')
+        + (q ? `&q=${encodeURIComponent(q)}` : '');
     const my = ++log.reqId;
     log.loading = true;
     $('logPrev').disabled = true;
@@ -1278,6 +1588,13 @@
     let data;
     try {
       data = await api(url);
+    } catch (e) {
+      if (my !== log.reqId) return;
+      if (log.requests && e.status === 503) {
+        toast('请求视图暂不可用，已切换至事件视图');
+        return switchLogView(false);
+      }
+      throw e;
     } finally {
       if (my === log.reqId) {
         log.loading = false;
@@ -1286,10 +1603,15 @@
       }
     }
     // 已有更新的请求（连续点击 / 搜索变更）：丢弃这次响应，别覆盖新状态。
-    if (my !== log.reqId) return;
+    if (my !== log.reqId || !data) return;
     // 期间发生过「清空」：rowid 已从 1 重来，旧游标会指到新数据，回首页重来一次。
     if (data.generation_mismatch) {
       log.gen = data.generation;
+      log.sel = null;
+      detailRequest++;
+      $('logDetail').innerHTML = '';
+      $('logList').innerHTML = '';
+      $('page-logs').classList.remove('show-detail');
       // 必须显式重置 target：否则会拿着失效游标再请求一次，甚至在同一空页上打转。
       if (opts.resetRetried) return;
       log.hasMore = false; log.nextCursor = null;
@@ -1304,10 +1626,11 @@
     log.gen = data.generation;
     // 未落盘事件（内存 ring）单独返回：只做首屏 overlay，不参与分页与游标，
     // 否则 pending 占满一页时游标会指向被挤掉的 DB 行，翻页直接丢数据。
-    const pending = data.pending || [];
+    const pageRows = (log.requests ? data.requests : data.events) || [];
+    const pending = log.requests ? [] : data.pending || [];
     log.pendingCount = pending.length;
-    log.dbCount = (data.events || []).length;
-    log.rows = pending.concat(data.events || []);
+    log.dbCount = pageRows.length;
+    log.rows = pending.concat(pageRows);
     // total 为 null = 有筛选、后端没做精确 COUNT（省掉与取页 LIKE 重复的全表扫）。
     log.total = data.total == null ? null : data.total;
     log.totalExact = data.total_exact !== false && log.total != null;
@@ -1315,7 +1638,7 @@
     log.nextCursor = data.next_before_id == null ? null : data.next_before_id;
     // 整页空且**确实到底**才回首页；若 has_more=true（整页都是坏行），
     // 必须靠 nextCursor 继续往后翻，否则后面的正常日志永远看不到。
-    if ((data.events || []).length === 0 && !data.has_more && log.cursor != null) {
+    if (pageRows.length === 0 && !data.has_more && log.cursor != null) {
       if (opts.resetRetried) return;
       return loadLogs({
         ...opts, resetRetried: true,
@@ -1323,41 +1646,87 @@
       });
     }
 
+    const prevSel = log.sel;
+    const keep = log.rows.some(e => e.id === log.sel);
+    if (!keep) log.sel = log.rows.length ? log.rows[0].id : null;
+    const list = $('logList');
+    const focused = list.contains?.(document.activeElement);
     $('logList').innerHTML = log.rows.length
-      ? log.rows.map(logRowHtml).join('')
-      : emptyBox('没有符合条件的事件');
+      ? log.rows.map(log.requests ? requestRowHtml : logRowHtml).join('')
+      : emptyBox(log.requests ? '没有符合条件的请求' : '没有符合条件的事件');
+    if (focused) list.querySelector('.active')?.focus({ preventScroll: true });
+    if (opts.target) list.scrollTop = 0;
 
     renderLogMeta();
     $('logPrev').disabled = log.stack.length === 0;
     $('logNext').disabled = !log.hasMore || log.nextCursor == null;
 
-    // 选中项：优先保留原选择，否则自动选第一条
-    const prevSel = log.sel;
-    const keep = log.rows.some(e => e.id === log.sel);
-    if (!keep) log.sel = log.rows.length ? log.rows[0].id : null;
-    document.querySelectorAll('#logList .lrow').forEach(el => {
-      const on = Number(el.dataset.logId) === log.sel;
-      el.classList.toggle('active', on);
-      el.setAttribute('aria-selected', on ? 'true' : 'false');
-    });
-    if (log.sel == null) { $('logDetail').innerHTML = emptyBox('左侧选择一条事件'); return; }
-    // 自动刷新只刷列表：选中项没变就别重绘详情，否则用户正在读的内容、
-    // 展开的折叠区与滚动位置都会被冲掉（旧实现还强制回第一页）。
-    if (opts.detail === false && log.sel === prevSel) return;
-    await showLogDetail(log.sel);
+    if (log.sel == null) {
+      $('logDetail').innerHTML = emptyBox('没有可显示的详情');
+      $('page-logs').classList.remove('show-detail');
+      return;
+    }
+    if (compactView.matches && !$('page-logs').classList.contains('show-detail')) return;
+    if (compactView.matches && opts.detail === false && !keep) {
+      viewDetail('log', false);
+      return;
+    }
+    // 处理中的请求允许轮询详情，已完成且摘要不变时避免重取正文。
+    const selected = log.rows.find(e => e.id === log.sel);
+    if (opts.detail === false && keep && (!log.requests || (!pendingRequest(selected)
+        && renderedSummary === JSON.stringify(selected)))) return;
+    await showLogDetail(log.sel, keep);
   }
   loaders.logs = loadLogs;
 
-  async function showLogDetail(id) {
-    $('logDetail').innerHTML = '<div class="skeleton">'
-      + '<div class="sk-line w60"></div><div class="sk-line w80"></div>'
-      + '<div class="sk-line w40"></div></div>';
+  let detailRequest = 0;
+  let renderedSummary = null;
+  async function showLogDetail(id, refresh = false) {
+    const request = ++detailRequest;
+    const box = $('logDetail');
+    if (!refresh) {
+      renderedSummary = null;
+      log.section = 'overview';
+      $('logDetail').scrollTop = 0;
+      $('logDetail').innerHTML = '<div class="skeleton">'
+        + '<div class="sk-line w60"></div><div class="sk-line w80"></div>'
+        + '<div class="sk-line w40"></div></div>';
+    }
     try {
-      const d = await api('/logs/detail?id=' + encodeURIComponent(id));
-      if (log.sel !== id) return; // 期间已切到别的行
-      const card = logDetailHtml(d.event || d);
-      $('logDetail').innerHTML = `<div class="d-card">${card}</div>`;
+      const d = await api(log.requests ? `/requests/detail?id=${encodeURIComponent(id)}&gen=${log.gen}`
+        : '/logs/detail?id=' + encodeURIComponent(id));
+      if (request !== detailRequest || log.sel !== id || !d) return;
+      if (log.requests && d.generation_mismatch) {
+        log.gen = d.generation;
+        log.sel = null;
+        box.innerHTML = emptyBox('记录已更新，请刷新列表');
+        return;
+      }
+      const card = log.requests ? requestDetailHtml(d) : logDetailHtml(d.event || d);
+      const state = new Map();
+      if (refresh) {
+        box.querySelectorAll('details').forEach(el => state.set(el.querySelector('summary').firstChild.textContent, el.open));
+      }
+      const offsets = refresh ? Array.from(box.querySelectorAll('pre'), el => el.scrollTop) : [];
+      const top = box.scrollTop;
+      const focus = box.contains?.(document.activeElement) ? document.activeElement.dataset.section : null;
+      box.innerHTML = `<div class="d-card">${card}</div>`;
+      box.querySelectorAll('details').forEach(el => {
+        const title = el.querySelector('summary').firstChild.textContent;
+        if (state.has(title)) el.open = state.get(title);
+      });
+      box.querySelectorAll('pre').forEach((el, i) => { el.scrollTop = offsets[i] || 0; });
+      if (focus) box.querySelector(`[data-section="${focus}"]`)?.focus({ preventScroll: true });
+      box.scrollTop = top;
+      renderedSummary = log.requests ? JSON.stringify(d.request) : null;
     } catch (e) {
+      if (request !== detailRequest || log.sel !== id) return;
+      if (log.requests && (e.status === 404 || e.status === 409)) {
+        log.sel = null;
+        box.innerHTML = emptyBox('记录已失效，请刷新列表');
+        return;
+      }
+      if (refresh && box.querySelector('.d-card')) { toast('详情更新失败：' + e.message, true); return; }
       $('logDetail').innerHTML = `<div class="note warn">详情加载失败：${esc(e.message)}</div>`;
     }
   }
@@ -1366,17 +1735,28 @@
     const row = ev.target.closest('.lrow');
     if (!row) return;
     const id = Number(row.dataset.logId);
-    if (id === log.sel) return;
+    viewDetail('log', true);
     log.sel = id;
     document.querySelectorAll('#logList .lrow').forEach(el => {
       const on = Number(el.dataset.logId) === id;
       el.classList.toggle('active', on);
-      el.setAttribute('aria-selected', on ? 'true' : 'false');
+      el.setAttribute('aria-current', on ? 'true' : 'false');
     });
     showLogDetail(id);
   });
   // 详情里的「导出完整报文」按钮（详情为重绘 innerHTML，用委托避免重绑）
   $('logDetail').addEventListener('click', ev => {
+    const box = $('logDetail');
+    if (ev.target.closest('[data-copy-request]')) return copyFrom(box.querySelector('[data-request-id]'), ev.target);
+    const tab = ev.target.closest('[data-section]');
+    if (tab) {
+      log.section = tab.dataset.section;
+      box.querySelectorAll('[data-section]').forEach(el => el.setAttribute('aria-pressed', String(el === tab)));
+      box.querySelectorAll('[data-panel]').forEach(el => {
+        el.hidden = log.section !== el.dataset.panel && !(log.section === 'overview' && ['request', 'response'].includes(el.dataset.panel));
+      });
+      return;
+    }
     const btn = ev.target.closest('[data-trace-id]');
     if (!btn || btn.disabled) return;
     const id = btn.dataset.traceId;
@@ -1386,31 +1766,18 @@
       'maskit-trace-' + id + '.txt', btn);
   });
   $('logType').addEventListener('change', () => {
-    // 筛选变更必须**同步**重置分页并作废在途请求：否则「刷新」会拿新筛选 +
-    // 旧游标去查，直接跳过新筛选的首页（且旧响应会把首页结果覆盖掉）。
     log.type = $('logType').value;
-    log.sel = null; log.cursor = null; log.stack = []; log.page = 1; log.reqId++;
-    // 旧筛选的翻页态必须一起作废：否则首页请求失败后 Next 会带旧游标再发一次。
-    log.hasMore = false; log.nextCursor = null;
-    loadLogs({ target: { cursor: null, page: 1, stack: [] } }).catch(e => toast(e.message, true));
+    resetLogs();
   });
   let logSearchTimer = null;
   $('logSearch').addEventListener('input', () => {
     clearTimeout(logSearchTimer);
-    logSearchTimer = setTimeout(() => {
-      log.q = $('logSearch').value;
-      log.sel = null; log.cursor = null; log.stack = []; log.page = 1; log.reqId++;
-      log.hasMore = false; log.nextCursor = null;
-      loadLogs({ target: { cursor: null, page: 1, stack: [] } }).catch(e => toast(e.message, true));
-    }, 250);
+    logSearchTimer = setTimeout(resetLogs, 250);
   });
   $('logLimit').addEventListener('change', () => {
     // 上限 200：后端允许 2000，但一次渲染 2000 行 DOM 会明显卡顿。
     log.limit = Math.min(200, Math.max(1, Number($('logLimit').value) || 100));
-    log.sel = null; log.cursor = null; log.stack = []; log.page = 1; log.reqId++;
-    log.hasMore = false; log.nextCursor = null;
-    loadLogs({ target: { cursor: null, page: 1, stack: [] } })
-      .catch(e => toast(e.message, true));
+    resetLogs();
   });
   $('logAuto').addEventListener('change', ev => {
     if (ev.target.checked) { startLogAuto(); toast('已开启自动刷新（10s，搜索时暂停）'); }
@@ -1437,7 +1804,11 @@
   });
   // 导出：按**当前筛选**导出（旧实现忽略筛选、且超过 2000 条静默截断）
   $('logExport').addEventListener('click', ev => {
-    const q = log.q.trim();
+    const q = $('logSearch').value.trim();
+    if (log.requests) {
+      const params = requestParams(q);
+      return downloadFile('/requests/export' + (params ? '?' + params : ''), 'maskit-requests.json', ev.currentTarget);
+    }
     const params = [];
     if (log.type) params.push('event_type=' + encodeURIComponent(log.type));
     if (q) params.push('q=' + encodeURIComponent(q));
@@ -1445,23 +1816,25 @@
     downloadFile(path, 'maskit-logs.json', ev.currentTarget);
   });
   $('logClear').addEventListener('click', () => {
-    if (!confirm('清空事件日志？（统计摘要保留）')) return;
+    if (!confirm('清空全部请求及事件日志？此操作不受筛选条件限制，统计摘要保留。')) return;
     api('/logs/clear', { method: 'POST' }).then(() => {
       toast('已清空');
-      log.cursor = null; log.stack = []; log.page = 1; log.sel = null;
-      log.hasMore = false; log.nextCursor = null;
-      return loadLogs();
+      return resetLogs();
     }).catch(e => toast(e.message, true));
   });
 
   /* ==================== 审计（主从双栏） ==================== */
   const audit = { sev: '', q: '', rows: [], sel: null };
 
+  compactView.addEventListener?.('change', () => {
+    if (!compactView.matches && currentPage === 'logs' && log.sel != null) showLogDetail(log.sel);
+  });
+
   function auditRowHtml(a) {
     return `<button class="lrow ${audit.sel === a.id ? 'active' : ''}" data-audit-id="${a.id}"
               aria-current="${audit.sel === a.id ? 'true' : 'false'}">
         <span class="lrow-top">
-          <span class="lrow-time">${esc(fmtTime(a.ts))}</span>
+          <span class="lrow-time">${esc(fmtTs(a.ts))}</span>
           <span class="sev sev-${esc(a.severity)}">${esc(a.severity)}</span>
         </span>
         <span class="lrow-sub"><span class="lrow-path">${esc(a.signal_type)}</span></span>
@@ -1510,14 +1883,17 @@
       }
       return true;
     });
+    if (!rows.some(a => a.id === audit.sel)) {
+      $('page-audit').classList.remove('show-detail');
+      audit.sel = rows[0]?.id ?? null;
+    }
     $('auditList').innerHTML = rows.length
       ? rows.map(auditRowHtml).join('')
       : emptyBox(audit.rows.length ? '没有符合筛选条件的审计' : '暂无审计事件');
     $('auditMeta').textContent = audit.rows.length
       ? `已加载最近 ${audit.rows.length} 条${rows.length !== audit.rows.length ? ` · 命中 ${rows.length}` : ''}`
       : '';
-    if (!rows.length) { audit.sel = null; $('auditDetail').innerHTML = emptyBox('左侧选择一条审计'); return; }
-    if (!rows.some(a => a.id === audit.sel)) audit.sel = rows[0].id;
+    if (!rows.length) { $('auditDetail').innerHTML = emptyBox('没有可显示的详情'); return; }
     const cur = rows.find(a => a.id === audit.sel) || audit.rows.find(a => a.id === audit.sel);
     if (cur) $('auditDetail').innerHTML = auditDetailHtml(cur);
   }
@@ -1526,7 +1902,15 @@
     const row = ev.target.closest('.lrow');
     if (!row) return;
     audit.sel = Number(row.dataset.auditId);
-    renderAudit();
+    $('auditList').querySelectorAll('.lrow').forEach(el => {
+      const on = Number(el.dataset.auditId) === audit.sel;
+      el.classList.toggle('active', on);
+      el.setAttribute('aria-current', String(on));
+    });
+    const cur = audit.rows.find(a => a.id === audit.sel);
+    if (cur) $('auditDetail').innerHTML = auditDetailHtml(cur);
+    $('auditDetail').scrollTop = 0;
+    viewDetail('audit', true);
   });
   $('auditSev').addEventListener('change', () => {
     audit.sev = $('auditSev').value;
@@ -1558,7 +1942,16 @@
            '工号 E12345，密钥 sk-abcdefghijklmnopqrstuvwxyz012345，邮箱 li@example.com。',
   };
 
+  let testRevision = 0;
+  function invalidateTest() {
+    testRevision++;
+    $('testResult').hidden = true;
+  }
+  $('page-test').addEventListener('input', invalidateTest);
   async function runMaskTest() {
+    if ($('btnRunTest').disabled) return;
+    invalidateTest();
+    const revision = testRevision;
     const text = $('testInput').value;
     if (!text.trim()) return toast('请输入待测文本', true);
     const body = {
@@ -1572,6 +1965,7 @@
     btn.textContent = '测试中…';
     try {
       const r = await api('/mask/test', { method: 'POST', body: JSON.stringify(body) });
+      if (testRevision !== revision) return;
       const items = r.items || [];
       const needles = items.map(it => it.original).filter(Boolean);
       $('testMasked').innerHTML = highlight(r.masked, []);
@@ -1588,6 +1982,7 @@
         : '<tr><td colspan="4" class="empty">未命中任何规则</td></tr>';
       $('testItemsWrap').hidden = !items.length;
       $('testResult').hidden = false;
+      if (currentPage === 'test') $('testResult').scrollIntoView?.({ block: 'nearest' });
     } catch (e) {
       toast('测试失败：' + e.message, true);
     } finally {
@@ -1602,6 +1997,7 @@
     if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') { ev.preventDefault(); runMaskTest(); }
   });
   document.querySelectorAll('[data-preset]').forEach(b => b.addEventListener('click', () => {
+    if ($('btnRunTest').disabled) return;
     $('testInput').value = TEST_PRESETS[b.dataset.preset] || '';
     runMaskTest();
   }));
@@ -1609,8 +2005,43 @@
   $('btnCopyRestored').addEventListener('click', () => copyFrom($('testRestored'), $('btnCopyRestored')));
 
   /* ==================== 设置 ==================== */
+  let settingsDirty = false;
+  let settingsRevision = 0;
+  function markSettingsDirty() {
+    settingsRevision++;
+    settingsDirty = true;
+    $('saveMsg').textContent = '有未保存的更改';
+    $('saveMsg').classList.add('dirty');
+  }
+  $('page-settings').addEventListener('input', markSettingsDirty);
+  window.addEventListener('beforeunload', ev => {
+    if (settingsDirty || allowDirty) { ev.preventDefault(); ev.returnValue = true; }
+  });
+  function lockSettings(locked) {
+    document.querySelectorAll('#page-settings input, #page-settings select, #page-settings button').forEach(el => {
+      if (el.id !== 'retrySettings') el.disabled = locked;
+    });
+  }
+  $('retrySettings').addEventListener('click', () => loadSettings().catch(e => toast(e.message, true)));
   async function loadSettings() {
-    const cfg = await api('/config');
+    if (settingsDirty) return;
+    const revision = ++settingsRevision;
+    lockSettings(true);
+    $('retrySettings').hidden = true;
+    $('saveMsg').textContent = '正在加载配置…';
+    try {
+      const cfg = await api('/config');
+      if (revision !== settingsRevision || !cfg) return;
+      fillSettings(cfg);
+      lockSettings(false);
+    } catch (err) {
+      if (revision !== settingsRevision) return;
+      $('retrySettings').hidden = false;
+      $('saveMsg').textContent = '配置加载失败';
+      throw err;
+    }
+  }
+  function fillSettings(cfg) {
     $('upstreamTarget').value = cfg.upstream.target || '';
     $('serverPort').value = cfg.server.port;
     $('serverBind').value = cfg.server.bind;
@@ -1630,8 +2061,12 @@
   loaders.settings = loadSettings;
 
   $('btnSave').addEventListener('click', async () => {
+    if ($('btnSave').disabled) return;
+    lockSettings(true);
+    const revision = settingsRevision;
     try {
       const cfg = await api('/config');
+      if (revision !== settingsRevision || !cfg) return;
       cfg.upstream.target = $('upstreamTarget').value.trim();
       cfg.server.port = parseInt($('serverPort').value, 10) || cfg.server.port;
       cfg.server.bind = $('serverBind').value.trim() || cfg.server.bind;
@@ -1650,14 +2085,20 @@
       const newTok = $('panelToken').value.trim();
       if (newTok && newTok !== cfg.panel_token) cfg.panel_token = newTok;
       const r = await api('/config', { method: 'POST', body: JSON.stringify(cfg) });
+      if (revision !== settingsRevision || !r) return;
       const w = (r.warnings || []);
       toast('已保存' + (w.length ? '（' + w.join('；') + '）' : ''), w.length > 0);
       if ($('panelToken').value.trim() !== cfg.panel_token) {
         TOKEN = $('panelToken').value.trim();
         localStorage.setItem(LS_TOKEN, TOKEN);
       }
-      $('saveMsg').textContent = '已保存 ' + new Date().toLocaleTimeString();
+      if (revision === settingsRevision) {
+        settingsDirty = false;
+        $('saveMsg').classList.remove('dirty');
+        $('saveMsg').textContent = '已保存 ' + new Date().toLocaleTimeString();
+      }
     } catch (e) { toast('保存失败：' + e.message, true); }
+    finally { if (revision === settingsRevision) lockSettings(false); }
   });
 
   $('btnRotateToken').addEventListener('click', () => {
@@ -1665,6 +2106,7 @@
     const a = new Uint8Array(24);
     crypto.getRandomValues(a);
     $('panelToken').value = Array.from(a).map(b => CH[b % CH.length]).join('');
+    markSettingsDirty();
     toast('已生成新令牌，记得点「保存配置」');
   });
 
@@ -1682,7 +2124,6 @@
   if (TOKEN) {
     api('/status').then(() => {
       enterApp();
-      switchPage(hashPage() || 'dashboard');
     }).catch(() => showLogin());
   } else {
     showLogin();

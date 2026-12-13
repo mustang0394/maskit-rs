@@ -145,11 +145,11 @@ pub fn prefix_regex(secret_prefixes: &[String]) -> Option<regex::Regex> {
             return cache.1.clone();
         }
     }
+    let mut ordered_prefixes: Vec<&String> =
+        secret_prefixes.iter().filter(|p| !p.is_empty()).collect();
+    ordered_prefixes.sort_by_key(|p| std::cmp::Reverse(p.chars().count()));
     let mut parts = Vec::new();
-    for p in secret_prefixes {
-        if p.is_empty() {
-            continue;
-        }
+    for p in ordered_prefixes {
         let mut pat = String::new();
         for ch in p.chars() {
             match ch {
@@ -202,12 +202,13 @@ const PREFIX_SHORT_TAIL_MAX: usize = 19;
 /// 前缀里的 `-` 与 `_` 是等价展开的（见 `prefix_regex`），故比对时二者互通。
 fn prefix_tail_len(matched: &str, prefixes: &[String]) -> Option<usize> {
     let chars: Vec<char> = matched.chars().collect();
+    let mut shortest_tail: Option<usize> = None;
     for p in prefixes {
         if p.is_empty() {
             continue;
         }
         let pc: Vec<char> = p.chars().collect();
-        if pc.len() > chars.len() {
+        if pc.len() + 8 > chars.len() || !chars[pc.len()].is_ascii_alphanumeric() {
             continue;
         }
         let hit = pc.iter().zip(chars.iter()).all(|(a, b)| {
@@ -218,10 +219,12 @@ fn prefix_tail_len(matched: &str, prefixes: &[String]) -> Option<usize> {
             }
         });
         if hit {
-            return Some(chars.len() - pc.len());
+            // 选择满足正则尾部条件的最长前缀，避免配置顺序改变短尾过滤。
+            let tail = chars.len() - pc.len();
+            shortest_tail = Some(shortest_tail.map_or(tail, |len| len.min(tail)));
         }
     }
-    None
+    shortest_tail
 }
 
 /// 前缀规则的命中区间（已过滤左边界、FIDO 类型串与短尾无数字的情形）。
@@ -963,7 +966,15 @@ impl<'a> MaskCtx<'a> {
             let mut token_of: std::collections::HashMap<&str, String> =
                 std::collections::HashMap::new();
             let mut matched_any = false;
-            for caps in rule.rx.captures_iter(&out) {
+            let nested = rules::NestedFields::collect(
+                rule.label,
+                &out,
+                &self.cfg.mask.builtin_rules,
+                rules::CheckOptions {
+                    ipv4_skip_net_broadcast: self.cfg.mask.ipv4_skip_net_broadcast,
+                },
+            );
+            for (caps, mut range) in rule.candidates(&out) {
                 let m0 = caps.get(0).unwrap();
                 // 惰性游标：跳过完全落在当前匹配之前的占位符（两者均升序）
                 while let Some((_, pe)) = ph_cur {
@@ -1011,10 +1022,15 @@ impl<'a> MaskCtx<'a> {
                 {
                     continue;
                 }
-                match self.policy(orig, rule.label) {
+                let policy_value = &out[range.clone()];
+                match self.policy(policy_value, rule.label) {
                     Policy::Allow | Policy::Warn => continue,
                     Policy::Block | Policy::Mask => {}
                 }
+                nested.expand(&mut range, |label, span| {
+                    self.policy(&out[span.clone()], label);
+                });
+                let orig = &out[range.clone()];
                 // 首次出现时取（或签发）占位符；复用已有映射
                 if !token_of.contains_key(orig) {
                     let token = {
@@ -1038,13 +1054,7 @@ impl<'a> MaskCtx<'a> {
                     continue;
                 }
                 matched_any = true;
-                // value_group=0 替换整段；>0 只替换捕获组区间
-                let (gs, ge) = if rule.value_group == 0 {
-                    (m0.start(), m0.end())
-                } else {
-                    (m.start(), m.end())
-                };
-                spans.push((gs, ge, token));
+                spans.push((range.start, range.end, token));
             }
             if matched_any {
                 hit_acc.extend(token_of.into_keys().map(str::to_string));
@@ -1697,6 +1707,155 @@ mod tests {
     }
 
     #[test]
+    fn batch1_default_roundtrip() {
+        let mut parts = test_ctx(&[]);
+        parts.0.mask.builtin_rules = crate::config::default_builtin_rules();
+        for text in [
+            "+86138-0000-0000",
+            "2223 0031 2200 3222",
+            "010-20000000EXT123",
+            "o'connor@example.com",
+        ] {
+            let masked = mask_with(&parts, text);
+            assert!(masked.starts_with("{{") && masked.ends_with("}}"));
+            assert_eq!(restore_with(&parts, &masked), text);
+        }
+    }
+
+    #[test]
+    fn batch3_roundtrip() {
+        let parts = test_ctx(&[]);
+        for text in ["GB82 WEST 1234 5698 7654 32", "de89 3704 0044 0532 0130 00", "-----BEGIN PGP PRIVATE KEY BLOCK----- sample text sample text -----END PGP PRIVATE KEY BLOCK-----"] {
+            let masked=mask_with(&parts,text);
+            assert!(masked.starts_with("{{") && masked.ends_with("}}"));
+            assert_eq!(restore_with(&parts,&masked),text);
+        }
+    }
+
+    #[test]
+    fn batch3_grouped_iban_preserves_card_action() {
+        let mut parts = test_ctx(&[]);
+        parts
+            .0
+            .mask
+            .rule_actions
+            .insert("CARD".into(), "block".into());
+        let iban = "DE95 4111 1111 1111 1111 00";
+        let (masked, outcome) = mask_with_outcome(&parts, iban);
+        assert!(masked.starts_with("{{IBAN_") && masked.ends_with("}}"));
+        assert!(outcome.blocked_labels.contains("CARD"));
+        assert_eq!(restore_with(&parts, &masked), iban);
+    }
+
+    #[test]
+    fn batch2_long_text_roundtrip() {
+        let mut parts = test_ctx(&[]);
+        parts
+            .0
+            .mask
+            .rule_actions
+            .insert("CARD".into(), "warn".into());
+        let text =
+            "4111111111111111@example.com MAC:aa:bb:cc:dd:ee:ff ip:fd00::1 结束\n".repeat(2000);
+        let (masked, outcome) = mask_with_outcome(&parts, &text);
+        assert_eq!(outcome.warned, 2000);
+        for tag in ["{{EMAIL_", "{{MAC_", "{{IPV6PRIVATE_"] {
+            assert_eq!(masked.matches(tag).count(), 2000);
+        }
+        assert_eq!(restore_with(&parts, &masked), text);
+    }
+
+    #[test]
+    fn review_grouped_card_keeps_adjacent_columns() {
+        let card = "4111 1111 1111 1111";
+        for sep in [" ", "-"] {
+            let mut parts = test_ctx(&[]);
+            parts.0.mask.builtin_rules = crate::config::default_builtin_rules();
+            let card = card.replace(' ', sep);
+            let row = format!("卡号：{card}{sep}2026");
+            let masked = mask_with(&parts, &row);
+            assert!(masked.starts_with("卡号：{{CARD_"));
+            assert!(masked.ends_with(&format!("}}}}{sep}2026")));
+            assert_eq!(restore_with(&parts, &masked), row);
+            let leading = format!("3999{sep}{card}");
+            let masked = mask_with(&parts, &leading);
+            assert!(masked.starts_with(&format!("3999{sep}{{{{CARD_")));
+            assert_eq!(restore_with(&parts, &masked), leading);
+            // 两个相交的四组候选均通过校验时，不应留下任一端的数字。
+            let ambiguous = format!("4008{sep}{card}");
+            let masked = mask_with(&parts, &ambiguous);
+            assert!(masked.starts_with("{{CARD_") && masked.ends_with("}}"));
+            assert_eq!(restore_with(&parts, &masked), ambiguous);
+            let pair = format!("{card}{sep}{card}");
+            let masked = mask_with(&parts, &pair);
+            assert_eq!(masked.matches("{{CARD_").count(), 2);
+            assert_eq!(restore_with(&parts, &masked), pair);
+            let invalid = "4111 1111 1111 1112 2026".replace(' ', sep);
+            assert_eq!(mask_with(&parts, &invalid), invalid);
+        }
+    }
+
+    #[test]
+    fn review_phone_email_overlap_and_independent_phone() {
+        let mut parts = test_ctx(&[]);
+        parts.0.mask.builtin_rules = crate::config::default_builtin_rules();
+        let text = "13812345678@example.com 13812345678";
+        let masked = mask_with(&parts, text);
+        assert!(masked.starts_with("{{EMAIL_"));
+        assert!(!masked.contains("@example.com"));
+        assert_eq!(masked.matches("{{PHONE_").count(), 1);
+        assert_eq!(restore_with(&parts, &masked), text);
+    }
+
+    #[test]
+    fn review_partial_phone_email_overlap() {
+        let text = "+86 13812345678@example.com";
+        let mut parts = test_ctx(&[]);
+        parts
+            .0
+            .mask
+            .rule_actions
+            .insert("EMAIL".into(), "block".into());
+        let (masked, outcome) = mask_with_outcome(&parts, text);
+        assert!(outcome.blocked_labels.contains("EMAIL"));
+        assert!(masked.starts_with("{{EMAIL_") && masked.ends_with("}}"));
+        assert_eq!(restore_with(&parts, &masked), text);
+    }
+
+    #[test]
+    fn review_phone_policy_on_email_overlap() {
+        let email = "13812345678@example.com";
+        for label in ["PHONE", "EMAIL"] {
+            let mut parts = test_ctx(&[]);
+            parts
+                .0
+                .mask
+                .rule_actions
+                .insert(label.into(), "block".into());
+            let (masked, outcome) = mask_with_outcome(&parts, email);
+            assert!(outcome.blocked_labels.contains(label));
+            assert!(masked.starts_with("{{EMAIL_"));
+            parts
+                .0
+                .mask
+                .rule_actions
+                .insert(label.into(), "warn".into());
+            let (masked, outcome) = mask_with_outcome(&parts, email);
+            assert_eq!(outcome.warned, 1);
+            assert!(outcome.warned_labels.contains(label));
+            assert!(outcome.blocked_labels.is_empty());
+            if label == "EMAIL" {
+                assert!(masked.starts_with("{{PHONE_"));
+            } else {
+                assert!(masked.starts_with("{{EMAIL_"));
+            }
+        }
+        let mut parts = test_ctx(&[]);
+        parts.0.mask.builtin_rules.insert("EMAIL".into(), false);
+        assert!(mask_with(&parts, email).starts_with("{{PHONE_"));
+    }
+
+    #[test]
     fn mask_phone_and_email() {
         let parts = test_ctx(&[]);
         let masked = mask_with(&parts, "电话13812345678 邮箱test@example.com");
@@ -1708,6 +1867,26 @@ mod tests {
         assert_eq!(restored, "电话13812345678 邮箱test@example.com");
     }
 
+    #[test]
+    fn batch4_default_flags_roundtrip() {
+        let mut parts = test_ctx(&[]);
+        parts.0.mask.builtin_rules = crate::config::default_builtin_rules();
+        let text = "ip:fd00::1 240e:1:2:3:4:5:6:: MAC:aa:bb:cc:dd:ee:ff";
+        assert_eq!(mask_with(&parts, text), text);
+
+        for label in ["IPV6_PRIVATE", "IPV6_PUBLIC", "MAC"] {
+            parts.0.mask.builtin_rules.insert(label.into(), true);
+        }
+        let masked = mask_with(&parts, text);
+        for token_label in ["{{IPV6PRIVATE_", "{{IPV6PUBLIC_", "{{MAC_"] {
+            assert!(
+                masked.contains(token_label),
+                "未识别标签 {token_label}: {masked}"
+            );
+        }
+        assert_eq!(restore_with(&parts, &masked), text);
+    }
+
     fn mask_with_outcome(
         ctx_parts: &(Config, SessionStore, CustomWords),
         text: &str,
@@ -1715,6 +1894,133 @@ mod tests {
         let ctx = MaskCtx::new(&ctx_parts.0, &ctx_parts.1, "t".into(), &ctx_parts.2);
         let out = ctx.mask(text);
         (out, ctx.take_outcome())
+    }
+
+    #[test]
+    fn batch2_unmasked_parent_actions() {
+        for (label, value) in [
+            ("CARD", "4111111111111111"),
+            ("IBAN", "GB82WEST12345698765432"),
+            ("PHONE", "13812345678"),
+        ] {
+            let mail = format!("{value}@example.com");
+            for parent in ["allow", "warn"] {
+                for action in ["block", "warn"] {
+                    let mut parts = test_ctx(&[]);
+                    if parent == "warn" {
+                        parts
+                            .0
+                            .mask
+                            .rule_actions
+                            .insert("EMAIL".into(), parent.into());
+                    } else {
+                        parts.0.mask.allow_values.push(mail.clone());
+                    }
+                    parts
+                        .0
+                        .mask
+                        .rule_actions
+                        .insert(label.into(), action.into());
+                    let (masked, outcome) = mask_with_outcome(&parts, &mail);
+                    assert_eq!(outcome.blocked_labels.contains(label), action == "block");
+                    assert_eq!(
+                        outcome.warned,
+                        usize::from(parent == "warn") + usize::from(action == "warn")
+                    );
+                    assert_eq!(masked.contains(value), action == "warn");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn batch2_embedded_actions() {
+        for (label, value) in [
+            ("CARD", "4111111111111111"),
+            ("IBAN", "GB82WEST12345698765432"),
+            ("LANDLINE", "010-20000000"),
+        ] {
+            let mail = format!("{value}@example.com");
+            for action in ["warn", "block"] {
+                let mut parts = test_ctx(&[]);
+                parts
+                    .0
+                    .mask
+                    .rule_actions
+                    .insert(label.into(), action.into());
+                let (masked, outcome) = mask_with_outcome(&parts, &mail);
+                assert!(masked.starts_with("{{EMAIL_"));
+                assert_eq!(restore_with(&parts, &masked), mail);
+                assert_eq!(outcome.blocked_labels.contains(label), action == "block");
+                assert_eq!(outcome.warned, if action == "warn" { 1 } else { 0 });
+                parts.0.mask.allow_values.push(value.into());
+                let (masked, outcome) = mask_with_outcome(&parts, &mail);
+                assert!(masked.starts_with("{{EMAIL_"));
+                assert!(outcome.blocked_labels.is_empty() && outcome.warned == 0);
+                parts.0.mask.allow_values.clear();
+                parts.0.mask.builtin_rules.insert(label.into(), false);
+                let (_, outcome) = mask_with_outcome(&parts, &mail);
+                assert!(outcome.blocked_labels.is_empty() && outcome.warned == 0);
+            }
+        }
+    }
+
+    #[test]
+    fn review_partial_email_card_overlap_masks_full_card() {
+        let mut parts = test_ctx(&[]);
+        parts
+            .0
+            .mask
+            .rule_actions
+            .insert("CARD".into(), "block".into());
+        let card = "4111 1111 1111 1111";
+        let text = format!("{card}@example.com");
+        let (masked, outcome) = mask_with_outcome(&parts, &text);
+        assert!(!masked.contains("4111"), "card prefix leaked: {masked}");
+        assert!(outcome.blocked_labels.contains("CARD"));
+        assert_eq!(restore_with(&parts, &masked), text);
+    }
+
+    #[test]
+    fn review_partial_children_roundtrip() {
+        for (label, value) in [
+            ("PHONE", "+86 13812345678"),
+            ("CARD", "4111 1111 1111 1111"),
+            ("LANDLINE", "010 20000000"),
+            ("IBAN", "GB82 WEST 1234 5698 7654 32"),
+        ] {
+            let text = format!("{value}@example.com");
+            let mut parts = test_ctx(&[]);
+            parts.0.mask.builtin_rules = crate::config::default_builtin_rules();
+            parts.0.mask.builtin_rules.insert(label.into(), true);
+            for action in ["mask", "warn", "block"] {
+                parts
+                    .0
+                    .mask
+                    .rule_actions
+                    .insert(label.into(), action.into());
+                let (masked, outcome) = mask_with_outcome(&parts, &text);
+                assert!(masked.starts_with("{{EMAIL_") && masked.ends_with("}}"));
+                assert_eq!(outcome.blocked_labels.contains(label), action == "block");
+                assert_eq!(outcome.warned, usize::from(action == "warn"));
+                assert_eq!(restore_with(&parts, &masked), text);
+            }
+        }
+    }
+
+    #[test]
+    fn review_mixed_address_actions() {
+        let mut parts = test_ctx(&[]);
+        parts
+            .0
+            .mask
+            .rule_actions
+            .insert("IP_INTERNAL".into(), "block".into());
+        let text = "fd00::10.1.2.3";
+        let (masked, outcome) = mask_with_outcome(&parts, text);
+        assert!(masked.starts_with("{{IPV6PRIVATE_") && masked.ends_with("}}"));
+        assert!(outcome.blocked_labels.contains("IP_INTERNAL"));
+        assert_eq!(restore_with(&parts, &masked), text);
     }
 
     #[test]

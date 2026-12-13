@@ -102,7 +102,7 @@ impl Default for UpstreamConfig {
 }
 
 /// 24 类内置规则开关，对齐 Python `shield_defaults.DEFAULT_BUILTIN_RULES`。
-/// 默认开启 7 类核心：API_KEY/CARD/CONNSTR/EMAIL/IDCARD/LANDLINE/PHONE。
+/// 默认开启 9 类，包括 SSH_PUBKEY 和 TG_BOT_TOKEN。
 pub fn default_builtin_rules() -> std::collections::BTreeMap<String, bool> {
     let on = [
         "API_KEY",
@@ -1352,7 +1352,7 @@ mod tests {
         assert_eq!(c, back);
         assert_eq!(c.server.port, 18701);
         assert!(c.fail_closed);
-        // 默认开启 7 类
+        assert_eq!(c.mask.builtin_rules.values().filter(|&&on| on).count(), 9);
         assert!(c.mask.builtin_rules["PHONE"]);
         assert!(!c.mask.builtin_rules["JWT"]);
     }

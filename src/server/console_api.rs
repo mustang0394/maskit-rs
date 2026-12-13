@@ -838,6 +838,8 @@ pub async fn export_logs(State(state): State<SharedState>, Query(q): Query<LogsQ
         let mut v = serde_json::to_value(&e).unwrap_or(Value::Null);
         if let Some(obj) = v.as_object_mut() {
             obj.remove("dialog");
+            // 脱敏摘要可能包含告警放行的原文，响应侧还包含上游文本。
+            obj.remove("masked_dialog");
             obj.remove("req_preview");
             obj.remove("resp_preview");
             // 请求头同样属原文类：含 `authorization`/`cookie` 等，导出恒脱敏

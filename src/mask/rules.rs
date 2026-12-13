@@ -77,6 +77,109 @@ pub struct Rule {
 }
 
 impl Rule {
+    /// 返回捕获组和实际替换范围。分组卡号的多个有效候选重叠时，遮盖它们的并集。
+    pub(crate) fn candidates<'a>(
+        &'a self,
+        text: &'a str,
+    ) -> impl Iterator<Item = (Captures<'a>, std::ops::Range<usize>)> {
+        let mut regular = self.rx.captures_iter(text);
+        let mut cursor = 0;
+        let mut pending: Option<(Captures<'a>, std::ops::Range<usize>)> = None;
+        std::iter::from_fn(move || {
+            if self.label == "MAC" {
+                // MAC: 后的 AC 可能先被当作第一组。边界不符时从下一字节重试。
+                while let Some(caps) = self.rx.captures_at(text, cursor) {
+                    let m = caps.get(0).unwrap();
+                    if self.checks.iter().all(|check| check(text, m, &caps)) {
+                        cursor = m.end();
+                        return Some((caps, m.range()));
+                    }
+                    cursor = m.start() + 1; // MAC 正则仅匹配 ASCII。
+                }
+                return None;
+            }
+            if self.label == "IBAN" {
+                // 分组账号尾随的短单词可能也像一组。按组回退，并从下一组继续寻找独立账号。
+                while let Some(caps) = self.rx.captures_at(text, cursor) {
+                    let m = caps.get(0).unwrap();
+                    cursor = m.end();
+                    if !m.as_str().contains(' ') {
+                        return Some((caps, m.range()));
+                    }
+                    cursor = m.start() + 5;
+                    for end in std::iter::once(m.end())
+                        .chain(m.as_str().rmatch_indices(' ').map(|(i, _)| m.start() + i))
+                    {
+                        if end - m.start() < 18 {
+                            break;
+                        }
+                        if !validators::iban_ok(&text[m.start()..end]) {
+                            continue;
+                        }
+                        let valid = self.rx.captures_at(&text[..end], m.start())?;
+                        let hit = valid.get(0).unwrap();
+                        if hit.end() == end && self.checks.iter().all(|c| c(text, hit, &valid)) {
+                            cursor = end;
+                            return Some((valid, hit.range()));
+                        }
+                    }
+                }
+                return None;
+            }
+            if self.label != "CARD" {
+                let caps = regular.next()?;
+                let value = caps.get(self.value_group).or_else(|| caps.get(0))?;
+                return Some((caps, value.range()));
+            }
+            while let Some(caps) = self.rx.captures_at(text, cursor) {
+                let m = caps.get(0).unwrap();
+                // 每个组起点只试一次，也能识别前一列数字后面的卡号。
+                cursor = m
+                    .as_str()
+                    .find([' ', '-'])
+                    .map_or(m.end(), |i| m.start() + i + 1);
+                let Some(valid) = self.card_candidate(text, caps) else {
+                    continue;
+                };
+                let range = valid.get(0).unwrap().range();
+                if let Some((_, prev)) = pending.as_mut() {
+                    if range.start < prev.end {
+                        prev.end = prev.end.max(range.end);
+                        continue;
+                    }
+                }
+                if let Some(hit) = pending.replace((valid, range)) {
+                    return Some(hit);
+                }
+            }
+            pending.take()
+        })
+    }
+
+    /// 仅在组间回退，保留原文的边界检查，不从连续数字中间截取前缀。
+    fn card_candidate<'a>(&self, text: &'a str, caps: Captures<'a>) -> Option<Captures<'a>> {
+        let valid = |c: &Captures<'_>| {
+            let m = c.get(0).unwrap();
+            self.checks.iter().all(|check| check(text, m, c)) && validators::card_ok(m.as_str())
+        };
+        if valid(&caps) {
+            return Some(caps);
+        }
+        let m = caps.get(0)?;
+        for (offset, _) in m.as_str().rmatch_indices([' ', '-']) {
+            if offset < 13 {
+                break;
+            }
+            let end = m.start() + offset;
+            if let Some(prefix) = self.rx.captures_at(&text[..end], m.start()) {
+                if prefix.get(0)?.range() == (m.start()..end) && valid(&prefix) {
+                    return Some(prefix);
+                }
+            }
+        }
+        None
+    }
+
     pub fn may_hit(&self, text: &str) -> bool {
         if self.markers.is_empty() {
             return true;
@@ -449,14 +552,31 @@ fn ip_public_r(text: &str, m: Match<'_>, _c: &Captures<'_>) -> bool {
     }
 }
 
-/// IPv6 左边界：`(?<![0-9A-Fa-f.])`
-fn ipv6_l(text: &str, m: Match<'_>, _c: &Captures<'_>) -> bool {
-    check_not_preceded_by(text, m, |c| c.is_ascii_hexdigit() || c == '.')
+// 字段名后的冒号可作为边界，纯十六进制组和连续冒号仍属于地址。
+fn after_address_label(before: &str) -> bool {
+    let Some(label) = before.strip_suffix(':') else {
+        return false;
+    };
+    label
+        .chars()
+        .rev()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .any(|c| !c.is_ascii_hexdigit())
 }
 
-/// IPv6 右边界：`(?![0-9A-Fa-f:])`
+/// IPv6 左侧不能从更长的地址中截取后缀。
+fn ipv6_l(text: &str, m: Match<'_>, _c: &Captures<'_>) -> bool {
+    check_not_preceded_by(text, m, |c| c.is_ascii_hexdigit() || matches!(c, '.' | ':'))
+        || after_address_label(&text[..m.start()])
+}
+
+/// 点号后跟数字时属于地址的一部分，保留句末标点。
 fn ipv6_r(text: &str, m: Match<'_>, _c: &Captures<'_>) -> bool {
-    check_not_followed_by(text, m, |c| c.is_ascii_hexdigit() || c == ':')
+    let rest = &text[m.end()..];
+    !rest
+        .strip_prefix('.')
+        .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+        && check_not_followed_by(text, m, |c| c.is_ascii_hexdigit() || c == ':')
 }
 
 /// SSH 公钥左边界：不得紧跟在 [A-Za-z0-9+/=_-] 后面
@@ -559,7 +679,8 @@ fn mac_l(text: &str, m: Match<'_>, _c: &Captures<'_>) -> bool {
         return true;
     }
     match text[..m.start()].chars().next_back() {
-        Some(c) => !(c.is_ascii_hexdigit() || c == ':' || c == '-' || c == '.'),
+        Some(':') => after_address_label(&text[..m.start()]),
+        Some(c) => !(c.is_ascii_hexdigit() || c == '-' || c == '.'),
         None => true,
     }
 }
@@ -573,7 +694,7 @@ fn mac_r(text: &str, m: Match<'_>, _c: &Captures<'_>) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// 规则表（顺序与 Python RULES 完全一致——CONNSTR 必须排在 EMAIL 之前）
+// 规则表（CONNSTR → EMAIL → PHONE，先识别完整邮箱）
 // ---------------------------------------------------------------------------
 
 /// 内置规则表。顺序敏感：CONNSTR 的豁免区间依赖它在 EMAIL 之前执行。
@@ -586,7 +707,16 @@ pub static RULES: Lazy<Vec<Rule>> = Lazy::new(|| {
         // 备份/中间件配置里很常见）。漏它 = 整块加密私钥原文上行。
         rule!(
             "PRIVATE_KEY",
-            r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----[\s\S]{20,}?-----END[^-]*PRIVATE KEY-----",
+            concat!(
+                r"-----BEGIN PGP PRIVATE KEY BLOCK-----(?:-{0,4}[^-]){20,}?-----END PGP PRIVATE KEY BLOCK-----|",
+                r"-----BEGIN PRIVATE KEY-----(?:-{0,4}[^-]){20,}?-----END PRIVATE KEY-----|",
+                r"-----BEGIN RSA PRIVATE KEY-----(?:-{0,4}[^-]){20,}?-----END RSA PRIVATE KEY-----|",
+                r"-----BEGIN EC PRIVATE KEY-----(?:-{0,4}[^-]){20,}?-----END EC PRIVATE KEY-----|",
+                r"-----BEGIN DSA PRIVATE KEY-----(?:-{0,4}[^-]){20,}?-----END DSA PRIVATE KEY-----|",
+                r"-----BEGIN OPENSSH PRIVATE KEY-----(?:-{0,4}[^-]){20,}?-----END OPENSSH PRIVATE KEY-----|",
+                r"-----BEGIN PGP PRIVATE KEY-----(?:-{0,4}[^-]){20,}?-----END PGP PRIVATE KEY-----|",
+                r"-----BEGIN ENCRYPTED PRIVATE KEY-----(?:-{0,4}[^-]){20,}?-----END ENCRYPTED PRIVATE KEY-----"
+            ),
             0,
             [],
             exempt = false,
@@ -831,18 +961,6 @@ pub static RULES: Lazy<Vec<Rule>> = Lazy::new(|| {
             markers = [":"],
             ci = false
         ),
-        // 手机号（单条交替分支，最左最长；Python 同款）：
-        // ① 前缀（+86/0086/(86)）+ 裸 11 位  ② 裸 11 位  ③ 带分隔（- 或空格，单种）
-        rule!(
-            "PHONE",
-            r"(?:\+?86|0086|[\(（]\+?86[\)）])[ \t\-]?1[3-9][0-9][0-9]{8}|1[3-9][0-9][0-9]{8}|1[3-9][0-9][\- ][0-9]{4}[\- ][0-9]{4}|1[3-9][0-9][\- ][0-9]{4}[ ][0-9]{4}|1[3-9][0-9][ ][0-9]{4}[\- ][0-9]{4}|1[3-9][0-9][ ][0-9]{4}[ ][0-9]{4}",
-            0,
-            [phone_plain_l, phone_sep_consistent, phone_r],
-            exempt = false,
-            avoid = false,
-            markers = ["1"],
-            ci = false
-        ),
         // EMAIL（CONNSTR 之后！左/右边界下沉）
         //
         // TLD 用**同质交替** `(?:[A-Za-z]{2,}|[CJK]{2,})` 而不是单一混合类：
@@ -851,12 +969,23 @@ pub static RULES: Lazy<Vec<Rule>> = Lazy::new(|| {
         // 中文 TLD（`.中国`）仍支持。
         rule!(
             "EMAIL",
-            r"[a-zA-Z0-9_\u{4e00}-\u{9fff}][\u{4e00}-\u{9fff}A-Za-z0-9._%+\-]{0,63}@[a-zA-Z0-9\-]+(?:\.[a-zA-Z0-9\-]+)*\.(?:[a-zA-Z]{2,}|[\u{4e00}-\u{9fff}]{2,})",
+            r"[a-zA-Z0-9_\u{4e00}-\u{9fff}][\u{4e00}-\u{9fff}A-Za-z0-9.'_%+\-]{0,63}@[a-zA-Z0-9\-]+(?:\.[a-zA-Z0-9\-]+)*\.(?:[a-zA-Z]{2,}|[\u{4e00}-\u{9fff}]{2,})",
             0,
             [email_l, email_r],
             exempt = false,
             avoid = true,
             markers = ["@"],
+            ci = false
+        ),
+        // 国家码与主体的分隔符独立；主体仅允许同一种分隔符。
+        rule!(
+            "PHONE",
+            r"(?:(?:\+?86|0086|[\(（]\+?86[\)）])[ \t\-]?)?1[3-9][0-9](?:[0-9]{8}| [0-9]{4} [0-9]{4}|-[0-9]{4}-[0-9]{4})",
+            0,
+            [phone_plain_l, phone_r],
+            exempt = false,
+            avoid = false,
+            markers = ["1"],
             ci = false
         ),
         // 座机
@@ -866,7 +995,7 @@ pub static RULES: Lazy<Vec<Rule>> = Lazy::new(|| {
         // （只有带 `+86`/`86`/`(86)` 前缀才命中）—— 默认开启的规则实际形同虚设。
         rule!(
             "LANDLINE",
-            r"(?:(?:\+?86|0086|[\(（]\+?86[\)）])[ \t\-]?)?(?:[\(（]0(?:10|2[0-9]|[3-9][0-9]{2})[\)）][ \t\-]?[2-9][0-9]{6,7}|0(?:10|2[0-9]|[3-9][0-9]{2})[\- \t][2-9][0-9]{6,7})(?:[\- \t]?(?:转|分机|ext|x|#)[\- \t]?[0-9]{1,5})?",
+            r"(?:(?:\+?86|0086|[\(（]\+?86[\)）])[ \t\-]?)?(?:[\(（]0(?:10|2[0-9]|[3-9][0-9]{2})[\)）][ \t\-]?[2-9][0-9]{6,7}|0(?:10|2[0-9]|[3-9][0-9]{2})[\- \t][2-9][0-9]{6,7})(?:[\- \t]?(?:转|分机|(?i:ext\.?|x)|#)[\- \t]?[0-9]{1,6})?",
             0,
             [landline_l, landline_r],
             exempt = false,
@@ -917,6 +1046,31 @@ pub static RULES: Lazy<Vec<Rule>> = Lazy::new(|| {
             markers = [],
             ci = false
         ),
+        // IPv6 私网（宽候选 + 语义校验）
+        rule!(
+            "IPV6_PRIVATE",
+            r"(?i:fe[89ab]|f[cd][0-9a-f])[0-9a-fA-F]:[0-9A-Fa-f:]{1,40}(?:[.][0-9]{1,3}){0,3}",
+            0,
+            [ipv6_l, ipv6_r],
+            exempt = false,
+            avoid = false,
+            markers = ["fe8", "fe9", "fea", "feb", "fc", "fd"],
+            ci = true
+        ),
+        // 公网 IPv6（全局单播 2000::/3；宽候选 + 语义校验）
+        //
+        // 正则已经锁在「首组为 2xxx/3xxx」上：全局单播首组取值 0x2000..=0x3fff，
+        // 而 0x2000 本身没有前导零可省，因此**真实书写形式必然是 4 位十六进制**。
+        rule!(
+            "IPV6_PUBLIC",
+            r"[23][0-9A-Fa-f]{3}(?::[0-9A-Fa-f]{0,4}){2,8}(?:[.][0-9]{1,3}){0,3}",
+            0,
+            [ipv6_l, ipv6_r],
+            exempt = false,
+            avoid = false,
+            markers = [],
+            ci = false
+        ),
         // 内网 IP（IP_PRIVATE：192.168 / 169.254 / CGNAT）
         rule!(
             "IP_PRIVATE",
@@ -949,34 +1103,6 @@ pub static RULES: Lazy<Vec<Rule>> = Lazy::new(|| {
             markers = ["10.", "172."],
             ci = false
         ),
-        // IPv6 私网（宽候选 + 语义校验）
-        rule!(
-            "IPV6_PRIVATE",
-            r"[0-9A-Fa-f:]{2,45}",
-            0,
-            [ipv6_l, ipv6_r],
-            exempt = false,
-            avoid = false,
-            markers = ["fe8", "fe9", "fea", "feb", "fc", "fd"],
-            ci = true
-        ),
-        // 公网 IPv6（全局单播 2000::/3；宽候选 + 语义校验）
-        //
-        // 正则已经锁在「首组为 2xxx/3xxx」上：全局单播首组取值 0x2000..=0x3fff，
-        // 而 0x2000 本身没有前导零可省，因此**真实书写形式必然是 4 位十六进制**。
-        // 这比 IPV6_PRIVATE 的 `[0-9A-Fa-f:]{2,45}` 宽候选要精确得多（后者之所以
-        // 必须够宽，是因为它靠 fe8/fc 等 marker 门控，且 :: 压缩位置不定），
-        // 所以这里不必再靠 marker 省性能，直接进恒候选组。
-        rule!(
-            "IPV6_PUBLIC",
-            r"(?:2[0-9A-Fa-f]{3}|3[0-9A-Fa-f]{3})(?::[0-9A-Fa-f]{0,4}){2,7}",
-            0,
-            [ipv6_l, ipv6_r],
-            exempt = false,
-            avoid = false,
-            markers = [],
-            ci = false
-        ),
         // 公网 IPv4（强防误伤边界 + 语义校验）
         rule!(
             "IP_PUBLIC",
@@ -988,23 +1114,23 @@ pub static RULES: Lazy<Vec<Rule>> = Lazy::new(|| {
             markers = [],
             ci = false
         ),
-        // 银行卡（无分隔 | 一致分隔分组；一致性由 card_sep_consistent 校验）
+        // 先识别完整 IBAN，避免内部数字分组被 CARD 提前替换。
         rule!(
-            "CARD",
-            r"[3-6][0-9]{12,18}|[3-6][0-9]{2,5}(?:[ \-][0-9]{1,6}){1,4}",
+            "IBAN",
+            r"[A-Za-z]{2}[0-9]{2}(?:[A-Za-z0-9]{11,30}|(?: [A-Za-z0-9]{4}){2,7}(?: [A-Za-z0-9]{1,4})?)",
             0,
-            [card_l, card_sep_groups, card_r],
+            [iban_l, iban_r],
             exempt = false,
             avoid = false,
             markers = [],
             ci = false
         ),
-        // IBAN
+        // Mastercard 2 系列仅匹配 2221–2720 的 16 位连续或四位分组号码。
         rule!(
-            "IBAN",
-            r"[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}",
+            "CARD",
+            r"(?:222[1-9]|22[3-9][0-9]|2[3-6][0-9]{2}|27[01][0-9]|2720)(?:[0-9]{12}|(?: [0-9]{4}){3}|(?:-[0-9]{4}){3})|[3-6][0-9]{12,18}|[3-6][0-9]{2,5}(?:[ \-][0-9]{1,6}){1,4}",
             0,
-            [iban_l, iban_r],
+            [card_l, card_sep_groups, card_r],
             exempt = false,
             avoid = false,
             markers = [],
@@ -1035,17 +1161,77 @@ pub static RULES: Lazy<Vec<Rule>> = Lazy::new(|| {
     ]
 });
 
-// PHONE/CARD 的分隔符一致性 Check（regex crate 无反向引用，下沉实现）
-fn phone_sep_consistent(text: &str, m: Match<'_>, caps: &Captures<'_>) -> bool {
-    // 捕获组 1 是分隔符（如有）；出现即要求前后一致（正则里已用 \1 形态拆解）。
-    // 本实现里正则拆成了「带分隔符捕获组」分支：([\- ])\d{4}\d{4}——该分支里
-    // 分隔符由捕获组记录，一致性由「整个匹配含且仅含一种分隔符」校验。
-    let matched = &text[m.start()..m.end()];
-    let has_dash = matched.contains('-');
-    let has_space = matched.contains(' ');
-    // (86) 括号形态没有分隔符
-    let _ = caps;
-    !(has_dash && has_space)
+/// 同一父字段可能覆盖不同类型的子字段。各规则内的范围互不相交，分别二分定位。
+#[derive(Default)]
+pub(crate) struct NestedFields {
+    groups: Vec<(&'static str, Vec<std::ops::Range<usize>>)>,
+}
+
+impl NestedFields {
+    pub(crate) fn collect(
+        parent: &str,
+        text: &str,
+        flags: &std::collections::BTreeMap<String, bool>,
+        opts: CheckOptions,
+    ) -> Self {
+        let children: &[&str] = match parent {
+            "EMAIL" => &["PHONE", "LANDLINE", "IBAN", "CARD"],
+            "IBAN" => &["CARD"],
+            "IPV6_PRIVATE" | "IPV6_PUBLIC" if text.contains('.') => {
+                &["IP_PRIVATE", "IP_INTERNAL", "IP_PUBLIC"]
+            }
+            _ => return Self::default(),
+        };
+        let mut groups = Vec::new();
+        for child in RULES.iter().filter(|r| {
+            children.contains(&r.label) && rule_enabled(r.label, flags) && r.may_hit(text)
+        }) {
+            let mut spans = Vec::new();
+            for (caps, span) in child.candidates(text) {
+                let m = caps.get(0).unwrap();
+                if child.checks.iter().all(|check| check(text, m, &caps))
+                    && semantic_check_with(child.label, m.as_str(), text, m, &caps, opts)
+                {
+                    spans.push(span);
+                }
+            }
+            if !spans.is_empty() {
+                groups.push((child.label, spans));
+            }
+        }
+        Self { groups }
+    }
+
+    /// 按相交范围扩展到完整字段，再对每个被覆盖的原始候选执行一次动作。
+    pub(crate) fn expand(
+        &self,
+        range: &mut std::ops::Range<usize>,
+        mut on_child: impl FnMut(&'static str, &std::ops::Range<usize>),
+    ) {
+        if self.groups.is_empty() {
+            return;
+        }
+        loop {
+            let before = range.clone();
+            for (_, spans) in &self.groups {
+                let i = spans.partition_point(|s| s.end <= range.start);
+                let j = spans.partition_point(|s| s.start < range.end);
+                if i < j {
+                    range.start = range.start.min(spans[i].start);
+                    range.end = range.end.max(spans[j - 1].end);
+                }
+            }
+            if *range == before {
+                break;
+            }
+        }
+        for (label, spans) in &self.groups {
+            let i = spans.partition_point(|s| s.end <= range.start);
+            for span in spans[i..].iter().take_while(|s| s.start < range.end) {
+                on_child(label, span);
+            }
+        }
+    }
 }
 
 fn phone_plain_l(text: &str, m: Match<'_>, _c: &Captures<'_>) -> bool {
@@ -1436,7 +1622,7 @@ mod tests {
             if !r.may_hit(text) {
                 continue;
             }
-            for c in r.rx.captures_iter(text) {
+            for (c, range) in r.candidates(text) {
                 let m = c.get(r.value_group).unwrap_or_else(|| c.get(0).unwrap());
                 let m0 = c.get(0).unwrap();
                 let orig = m.as_str();
@@ -1454,7 +1640,7 @@ mod tests {
                     continue;
                 }
                 taken.push((s, e));
-                out.push(orig.to_string());
+                out.push(text[range].to_string());
             }
         }
         out
@@ -1679,6 +1865,205 @@ mod tests {
         let allowed: std::collections::BTreeSet<&str> =
             crate::config::ALL_BUILTIN_RULES.iter().copied().collect();
         assert_eq!(labels, allowed, "规则 label 与 ALL_BUILTIN_RULES 不一致");
+    }
+
+    #[test]
+    fn batch1_phone_formats() {
+        for prefix in ["+86", "86", "0086", "(86)", "（+86）", "+86 ", "0086-"] {
+            for body in ["13800000000", "138 0000 0000", "138-0000-0000"] {
+                let phone = format!("{prefix}{body}");
+                assert_eq!(mask_hits("PHONE", &phone), [phone]);
+            }
+        }
+        for bad in [
+            "138 0000-0000",
+            "138-0000 0000",
+            "138 0000\n0000",
+            "9138000000000",
+        ] {
+            assert!(mask_hits("PHONE", bad).is_empty());
+        }
+    }
+
+    #[test]
+    fn batch1_card_range() {
+        for bin in [2220, 2221, 2223, 2700, 2720, 2721, 2900] {
+            let stem = format!("{bin}00000000000");
+            let card = (0..10)
+                .map(|d| format!("{stem}{d}"))
+                .find(|n| validators::card_ok(n))
+                .unwrap();
+            for sep in ["", " ", "-"] {
+                let grouped = [&card[..4], &card[4..8], &card[8..12], &card[12..]].join(sep);
+                if (2221..=2720).contains(&bin) {
+                    assert_eq!(mask_hits("CARD", &format!("{grouped} 2026")), [grouped]);
+                } else {
+                    assert!(mask_hits("CARD", &grouped).is_empty());
+                }
+            }
+        }
+        assert!(mask_hits("CARD", "2223003122003223").is_empty());
+    }
+
+    #[test]
+    fn batch1_landline_extension() {
+        for ext in ["ext", "EXT", "Ext", "x", "X", "转", "分机"] {
+            for sep in ["", " "] {
+                let phone = format!("010-20000000{sep}{ext}{sep}123");
+                assert_eq!(mask_hits("LANDLINE", &phone), [phone]);
+            }
+        }
+    }
+
+    #[test]
+    fn review_landline_ext_period() {
+        let value = "010-20000000ext.123";
+        assert_eq!(mask_hits("LANDLINE", value), [value]);
+    }
+
+    #[test]
+    fn batch1_email_apostrophe() {
+        for mail in [
+            "o'connor@example.com",
+            "d'arcy+tag@example.com",
+            "plain@example.com",
+        ] {
+            assert_eq!(mask_hits("EMAIL", &format!("'{mail}'")), [mail]);
+        }
+    }
+
+    #[test]
+    fn batch3_iban() {
+        for iban in [
+            "GB82WEST12345698765432",
+            "gb82west12345698765432",
+            "GB82 WEST 1234 5698 7654 32",
+            "DE89 3704 0044 0532 0130 00",
+            "gB82 WeSt 1234 5698 7654 32",
+            "CH93 0076 2011 6238 5295 7",
+        ] {
+            assert_eq!(mask_hits("IBAN", &format!("{iban} next word")), [iban]);
+        }
+        for invalid in [
+            "GB82 WEST 1234 5698 7654 33",
+            "GB82 W EST 1234 5698 7654 32",
+            "GB82 WEST 1234 5698 7654 32ABC",
+        ] {
+            assert!(mask_hits("IBAN", invalid).is_empty());
+        }
+    }
+
+    #[test]
+    fn batch3_private_blocks() {
+        let block = |kind: &str| {
+            format!(
+                "-----BEGIN {kind}-----\n{}\n-----END {kind}-----",
+                "sample only ".repeat(4)
+            )
+        };
+        let pgp = block("PGP PRIVATE KEY BLOCK");
+        let pem = block("ENCRYPTED PRIVATE KEY");
+        assert_eq!(
+            mask_hits("PRIVATE_KEY", &format!("{pgp} between {pem}")),
+            [pgp.clone(), pem]
+        );
+        assert!(mask_hits("PRIVATE_KEY", &pgp.replace("END PGP", "END RSA")).is_empty());
+        assert!(mask_hits("PRIVATE_KEY", "PGP PRIVATE KEY BLOCK").is_empty());
+    }
+
+    #[test]
+    fn review_private_key_mismatched_end_type() {
+        let bad = format!(
+            "-----BEGIN RSA PRIVATE KEY-----\n{}\n-----END EC PRIVATE KEY-----",
+            "synthetic body ".repeat(3)
+        );
+        assert!(mask_hits("PRIVATE_KEY", &bad).is_empty());
+        let good = format!(
+            "-----BEGIN EC PRIVATE KEY-----\n{}\n-----END EC PRIVATE KEY-----",
+            "synthetic body ".repeat(3)
+        );
+        assert_eq!(mask_hits("PRIVATE_KEY", &format!("{bad}\n{good}")), [good]);
+    }
+
+    #[test]
+    fn review_address_punctuation() {
+        assert_eq!(mask_hits("IPV6_PRIVATE", "fd00::1."), ["fd00::1"]);
+        assert!(mask_hits("IPV6_PUBLIC", "240e::12.1").is_empty());
+    }
+
+    #[test]
+    fn review_incomplete_then_complete_block() {
+        let header = "-----BEGIN EC PRIVATE KEY-----";
+        let good = format!(
+            "{header} {} -----END EC PRIVATE KEY-----",
+            "test data ".repeat(4)
+        );
+        assert_eq!(
+            mask_hits("PRIVATE_KEY", &format!("{header} incomplete {good}")),
+            [good]
+        );
+    }
+
+    #[test]
+    fn batch4_private_label() {
+        for label in ["ip:", "ip: ", "地址:", "地址：", "IPv6:"] {
+            for ip in ["fd00::1", "FE80::abcd"] {
+                assert_eq!(mask_hits("IPV6_PRIVATE", &format!("{label}{ip}")), [ip]);
+            }
+        }
+        for bad in [
+            "x1fd00::1",
+            "fd00:1:2:3:4:5:6:7::",
+            "fd00::1::1",
+            "abcd:fd00::1",
+        ] {
+            assert!(mask_hits("IPV6_PRIVATE", bad).is_empty());
+        }
+    }
+
+    #[test]
+    fn batch4_public_compression() {
+        for ip in ["240e:1:2:3:4:5:6::", "240e:1:2:3:4:5:6:0", "240e::1"] {
+            assert_eq!(mask_hits("IPV6_PUBLIC", ip), [ip]);
+        }
+        for bad in [
+            "240e:1:2:3:4:5:6:7::",
+            "240e::1::1",
+            "240e:1:2:3:4:5:6:7:8",
+            "2001:db8::1",
+        ] {
+            assert!(mask_hits("IPV6_PUBLIC", bad).is_empty());
+        }
+    }
+
+    #[test]
+    fn review_ipv6_embedded_ipv4_tail() {
+        assert_eq!(
+            mask_hits("IPV6_PRIVATE", "fd00::192.0.2.1"),
+            ["fd00::192.0.2.1"]
+        );
+        assert_eq!(
+            mask_hits("IPV6_PUBLIC", "2001:4860::192.0.2.1"),
+            ["2001:4860::192.0.2.1"]
+        );
+        assert!(mask_hits("IPV6_PRIVATE", "fd00::192.0.2.999").is_empty());
+    }
+
+    #[test]
+    fn batch4_mac_label() {
+        for label in ["MAC:", "mac: ", "地址:", "MAC地址："] {
+            for mac in ["aa:bb:cc:dd:ee:ff", "aa-bb-cc-dd-ee-ff"] {
+                assert_eq!(mask_hits("MAC", &format!("{label}{mac}")), [mac]);
+            }
+        }
+        for bad in [
+            "1aa:bb:cc:dd:ee:ff",
+            "00:aa:bb:cc:dd:ee:ff",
+            "aa:bb:cc:dd:ee:ff:00",
+            "aa:bb-cc:dd:ee:ff",
+        ] {
+            assert!(mask_hits("MAC", bad).is_empty());
+        }
     }
 
     #[test]

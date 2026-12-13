@@ -240,8 +240,8 @@ pub struct StreamDecoder {
     d: Option<flate2::Decompress>,
     header: Vec<u8>,
     done: bool,
-    /// 成员结束后的已见字节数（gzip trailer 最多 8 字节）。
-    post_done: usize,
+    trailer: Vec<u8>,
+    crc: flate2::Crc,
 }
 
 impl StreamDecoder {
@@ -251,18 +251,24 @@ impl StreamDecoder {
             d: None,
             header: Vec::new(),
             done: false,
-            post_done: 0,
+            trailer: Vec::new(),
+            crc: flate2::Crc::new(),
         }
     }
 
     /// 喂入压缩字节，把可解出的明文追加到 `out`。
     pub fn push(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
+        let start = out.len();
+        self.decode_chunk(input, out)?;
+        if self.kind == StreamDecodeKind::Gzip {
+            self.crc.update(&out[start..]);
+        }
+        Ok(())
+    }
+
+    fn decode_chunk(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
         if self.done {
-            self.post_done += input.len();
-            if self.post_done > 8 {
-                return Err("multi_member_or_trailing_data_unsupported".into());
-            }
-            return Ok(());
+            return self.collect_trailer(input);
         }
         if self.d.is_none() {
             self.header.extend_from_slice(input);
@@ -278,7 +284,7 @@ impl StreamDecoder {
                     self.d = Some(flate2::Decompress::new(false));
                     let d = self.d.as_mut().expect("just set");
                     let consumed = feed_deflate(d, &rest, out, &mut self.done)?;
-                    return self.check_trailing(&rest[consumed..]);
+                    return self.collect_trailer(&rest[consumed..]);
                 }
                 StreamDecodeKind::Deflate => {
                     if self.header.len() < 2 {
@@ -292,36 +298,48 @@ impl StreamDecoder {
                     let rest = std::mem::take(&mut self.header);
                     let d = self.d.as_mut().expect("just set");
                     let consumed = feed_deflate(d, &rest, out, &mut self.done)?;
-                    return self.check_trailing(&rest[consumed..]);
+                    return self.collect_trailer(&rest[consumed..]);
                 }
             }
         }
         let d = self.d.as_mut().expect("gzip header initialized");
         let consumed = feed_deflate(d, input, out, &mut self.done)?;
-        self.check_trailing(&input[consumed..])
+        self.collect_trailer(&input[consumed..])
     }
 
-    /// 成员结束后检查是否有未消费字节。
-    ///
-    /// gzip 的 raw deflate 在 StreamEnd 时剩下 8 字节 trailer；超过 8 字节是
-    /// 串联多成员（RFC1952 允许），当前实现不支持。**明确报错**，避免静默
-    /// 丢弃第二个成员（调用方会 warn 并截断，至少可见）；不是静默成功。
-    fn check_trailing(&self, rest: &[u8]) -> Result<(), String> {
-        if !self.done {
-            return Ok(());
-        }
-        let allowed = match self.kind {
-            StreamDecodeKind::Gzip => 8,
-            StreamDecodeKind::Deflate => 0,
+    // gzip 的 8 字节尾部可能分布在 StreamEnd 所在分片和随后的多个分片。
+    fn collect_trailer(&mut self, rest: &[u8]) -> Result<(), String> {
+        let allowed = if self.kind == StreamDecodeKind::Gzip {
+            8
+        } else {
+            0
         };
-        if rest.len() > allowed {
+        if self.trailer.len() + rest.len() > allowed {
             return Err("multi_member_or_trailing_data_unsupported".into());
         }
+        self.trailer.extend_from_slice(rest);
         Ok(())
     }
 
     /// 流结束：刷出尾部并校验完整性。
     pub fn finish(&mut self, out: &mut Vec<u8>) -> Result<(), String> {
+        let start = out.len();
+        self.finish_deflate(out)?;
+        if self.kind == StreamDecodeKind::Gzip {
+            self.crc.update(&out[start..]);
+            if self.trailer.len() != 8 {
+                return Err("gzip_trailer_incomplete".into());
+            }
+            if self.trailer[..4] != self.crc.sum().to_le_bytes()
+                || self.trailer[4..] != self.crc.amount().to_le_bytes()
+            {
+                return Err("gzip_trailer_mismatch".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_deflate(&mut self, out: &mut Vec<u8>) -> Result<(), String> {
         use flate2::{FlushDecompress, Status};
         if self.done {
             return Ok(());
@@ -487,6 +505,28 @@ mod tests {
         }
         dec.finish(&mut out).unwrap();
         assert_eq!(out, orig.as_bytes());
+    }
+
+    #[test]
+    fn streaming_gzip_requires_complete_valid_trailer() {
+        let bytes = gzip(b"data: {}\n\n");
+        let check = |bytes: &[u8]| {
+            let mut decoder = StreamDecoder::new(StreamDecodeKind::Gzip);
+            let mut out = Vec::new();
+            for chunk in bytes.chunks(3) {
+                decoder.push(chunk, &mut out)?;
+            }
+            decoder.finish(&mut out)
+        };
+        check(&bytes).unwrap();
+        for missing in 1..=8 {
+            assert!(check(&bytes[..bytes.len() - missing]).is_err());
+        }
+        for offset in [4, 8] {
+            let mut corrupt = bytes.clone();
+            corrupt[bytes.len() - offset] ^= 1;
+            assert!(check(&corrupt).is_err());
+        }
     }
 
     #[test]
