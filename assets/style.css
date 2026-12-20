@@ -147,9 +147,13 @@ table.kv td:last-child { text-align: right; overflow-wrap: anywhere; }
 .login-hint, .login-foot { color: var(--fg-muted); font-size: 13px; margin: 10px 0 0; }
 .login-error { color: var(--danger); margin-top: 12px; }
 .login-foot { display: flex; align-items: center; justify-content: center; gap: 6px; margin-top: 18px; }
-.login-card .field,
-.login-card input { display: block; width: 100%; box-sizing: border-box; }
-.login-card input { min-height: 44px; padding: 0 12px; font-size: 16px; }
+.login-card .field { display: grid; gap: 10px; }
+.login-card input { width: 100%; box-sizing: border-box; min-height: 44px; padding: 0 12px; font-size: 16px; }
+.login-card input:focus {
+  border-color: var(--accent);
+  outline: 2px solid transparent;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent);
+}
 #allowValues { display: block; width: 100%; box-sizing: border-box; }
 
 /* 事件浏览与检查器 */

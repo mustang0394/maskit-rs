@@ -242,10 +242,8 @@ fn page(conn: &Connection, f: &RequestFilter, limit: usize) -> Result<Vec<Reques
         _ => return Err("invalid cache filter".into()),
     };
     if !cache.is_empty() {
-        sql.push_str(
-            " AND (CASE WHEN coalesce(json_extract(payload,'$.usage.invalid'),0) = 0
-                       THEN json_extract(payload,'$.usage.cache_hit_rate') END)",
-        );
+        // 仅在输入和缓存计数通过校验时才保存命中率；输出异常不影响筛选。
+        sql.push_str(" AND json_extract(payload,'$.usage.cache_hit_rate')");
         sql.push_str(cache);
     }
     if let Some(q) = f.q.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
@@ -539,6 +537,7 @@ mod tests {
         first.state = "completed".into();
         first.usage = Some(RequestUsage {
             cache_hit_rate: Some(0.8),
+            invalid: true, // 输出异常，但缓存率已经独立通过校验。
             ..Default::default()
         });
         db.enqueue_request(first);

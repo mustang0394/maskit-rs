@@ -1157,16 +1157,34 @@
     const u = r.usage || {};
     if (u.incomplete) return { label: '采集不完整' };
     const input = u.input_tokens, read = u.cache_read_tokens, write = u.cache_write_tokens;
+    const output = u.output_tokens, miss = u.cache_miss_tokens, total = u.total_tokens;
     const rate = u.cache_hit_rate ?? (input > 0 && read != null ? read / input : null);
-    if (u.invalid || (rate != null && (!Number.isFinite(rate) || rate < 0 || rate > 1))
-        || [input, read, write, u.cache_miss_tokens].some(n => n != null && (!Number.isFinite(n) || n < 0))
-        || (input != null && read != null && (read + (write ?? 0) > input
-          || (u.cache_miss_tokens != null && read + u.cache_miss_tokens !== input)))) {
-      return { label: '数据异常' };
+    const bad = note => ({ label: '数据异常', note });
+    if ([input, read, write, miss].some(n => n != null && (!Number.isFinite(n) || n < 0))
+        || (rate != null && (!Number.isFinite(rate) || rate < 0 || rate > 1))) {
+      return bad('输入或缓存计数超出有效范围');
     }
-    if (input === 0) return { label: '不适用' };
-    if (rate == null) return { label: pendingRequest(r) ? '等待响应' : r.state === 'incomplete' || r.request_id?.startsWith('legacy-') ? '未采集' : '未提供' };
-    return { rate, label: (rate * 100).toFixed(1) + '%' };
+    if (input != null && ((read ?? 0) + (write ?? 0) > input || miss > input
+        || (read != null && miss != null && read + miss !== input))) {
+      return bad('缓存明细与输入 Token 数不一致');
+    }
+    let note = '';
+    if (input != null && output != null && total != null && input + output !== total) {
+      note = '输入与输出之和不等于总用量';
+    } else if (output != null && u.reasoning_tokens > output) {
+      note = '推理 Token 数超过输出';
+    } else if (u.invalid) {
+      note = '上游用量字段无效或相互冲突';
+    }
+    // 后端单独验证缓存率；不可用异常的原始计数自行推算。
+    if (u.invalid && u.cache_hit_rate == null) return bad(note);
+    if (input === 0) return { label: '不适用', note };
+    if (rate == null) {
+      if (pendingRequest(r)) return { label: '等待响应', note };
+      if (r.state === 'incomplete' || r.request_id?.startsWith('legacy-')) return { label: '未采集', note };
+      return { label: total != null && input == null && output == null ? '明细未提供' : '未提供', note };
+    }
+    return { rate, label: (rate * 100).toFixed(1) + '%', note };
   }
 
   function requestRowHtml(r) {
@@ -1180,7 +1198,7 @@
         <span class="lrow-time">${fmtTs(r.started_at).slice(5)}</span></span>
       <span class="lrow-path">${esc(r.method)} ${esc(r.path)}</span>
       <span class="req-numbers"><span>↑ ${compactTokens(u.input_tokens)}</span><span>↓ ${compactTokens(u.output_tokens)}</span>
-        <span class="req-cache">缓存 ${stats.rate == null ? '—' : stats.label}</span><span>${latency(r.duration_ms)}</span></span>
+        <span class="req-cache">缓存 ${stats.label}</span><span>${latency(r.duration_ms)}</span></span>
       <span class="req-facts ${r.warning_count || r.unresolved_count ? 'lrow-flag' : ''}">${facts.join(' · ')}</span>
     </button>`;
   }
@@ -1210,6 +1228,7 @@
         <div title="上游缓存读取 Token ÷ 总输入 Token">缓存命中率<strong class="req-cache">${stats.label}</strong></div>
       </div>
       ${bar ? `<div class="cache-bar" aria-hidden="true">${bar}</div>` : ''}
+      ${stats.note ? `<div class="req-legend warn-text">${esc(stats.note)}</div>` : ''}
       <div class="req-legend">${legend.join('')}</div>
       <div class="req-legend"><span>输入 ${tokens(input)}</span><span>输出 ${tokens(u.output_tokens)}</span>
         <span>推理 ${tokens(u.reasoning_tokens)}</span></div>

@@ -150,18 +150,18 @@ impl RequestUsage {
     }
 }
 
-/// 单个事件内的字段别名必须相等。事件间后报的累计计数覆盖前值，包含 0。
-fn sample(fields: &[Option<&serde_json::Value>], dst: &mut Option<u64>, invalid: &mut bool) {
+/// 兼容层常把另一套别名补成 0。只有同帧的非零值一致时才采用它。
+/// 单独上报的 0 仍是有效更新，不能对整个流取最大值。
+fn sample(fields: &[Option<&serde_json::Value>], invalid: &mut bool) -> Option<u64> {
     let mut next = None;
     for value in fields.iter().flatten().filter(|v| !v.is_null()) {
         match value.as_u64().filter(|&n| n <= i64::MAX as u64) {
-            Some(n) if next.is_none() || next == Some(n) => next = Some(n),
+            Some(n) if next.is_none() || next == Some(0) => next = Some(n),
+            Some(n) if n == 0 || next == Some(n) => {}
             _ => *invalid = true,
         }
     }
-    if next.is_some() {
-        *dst = next;
-    }
+    next
 }
 
 #[derive(Default)]
@@ -169,6 +169,8 @@ struct UsageSamples {
     counts: RequestUsage,
     // Messages 的 input_tokens 仅是普通输入，流末统一加上缓存，避免重复累计。
     messages: bool,
+    responses: bool,
+    cache_invalid: bool,
     infer_messages: bool,
 }
 
@@ -185,24 +187,58 @@ impl UsageSamples {
         );
         Self {
             messages,
+            responses: protocol.trim().eq_ignore_ascii_case("responses"),
             infer_messages: matches!(protocol.trim(), "" | "unknown"),
             ..Self::default()
         }
     }
 
     fn event(&mut self, data: &serde_json::Value) {
-        let Some(u) = [
-            data.get("usage"),
-            data.pointer("/message/usage"),
-            data.pointer("/response/usage"),
-            data.pointer("/meta/tokens"),
-        ]
-        .into_iter()
-        .flatten()
-        .find(|v| v.as_object().is_some_and(|obj| !obj.is_empty())) else {
+        let top = data.get("usage");
+        let response = data.pointer("/response/usage");
+        let message = data.pointer("/message/usage");
+        let candidates = if self.messages {
+            [message, top, response]
+        } else if self.responses {
+            [response, top, message]
+        } else {
+            [top, response, message]
+        };
+        // 先选有实际明细的对象，再选仅有正总量的对象；同级优先原生协议位置。
+        let source_rank = |v: &&serde_json::Value| {
+            let positive = |key: &str| v.get(key).and_then(|n| n.as_u64()).is_some_and(|n| n > 0);
+            if [
+                "input_tokens",
+                "prompt_tokens",
+                "output_tokens",
+                "completion_tokens",
+                "cache_read_input_tokens",
+                "cache_creation_input_tokens",
+                "prompt_cache_hit_tokens",
+                "prompt_cache_miss_tokens",
+                "cache_read_tokens",
+                "cache_write_tokens",
+                "cached_tokens",
+            ]
+            .into_iter()
+            .any(positive)
+            {
+                0
+            } else if positive("total_tokens") {
+                1
+            } else {
+                2
+            }
+        };
+        let Some(u) = candidates
+            .into_iter()
+            .chain([data.pointer("/meta/tokens")])
+            .flatten()
+            .filter(|v| v.as_object().is_some_and(|obj| !obj.is_empty()))
+            .min_by_key(source_rank)
+        else {
             return;
         };
-        // Chat 兼容层有时同时返回两套别名，prompt_tokens 已包含缓存。
         if self.infer_messages {
             if u.get("prompt_tokens").is_some() || u.get("input_tokens_details").is_some() {
                 self.infer_messages = false;
@@ -212,72 +248,129 @@ impl UsageSamples {
                     || u.get("cache_creation_input_tokens").is_some();
             }
         }
-        let s = &mut self.counts;
-        sample(
-            &[u.get("input_tokens"), u.get("prompt_tokens")],
-            &mut s.input_tokens,
-            &mut s.invalid,
-        );
-        if s.incomplete {
-            if s.input_tokens.is_none() || s.invalid {
-                *s = RequestUsage {
-                    incomplete: true,
-                    ..Default::default()
-                };
-                return;
+        let native = self.messages || self.responses;
+        let pair = |standard, chat| {
+            if native {
+                [standard, chat]
+            } else {
+                [chat, standard]
             }
-            s.incomplete = false;
-        }
-        sample(
-            &[u.get("output_tokens"), u.get("completion_tokens")],
-            &mut s.output_tokens,
-            &mut s.invalid,
+        };
+        let mut cache_invalid = false;
+        let mut invalid = false;
+        let input = sample(
+            &pair(u.get("input_tokens"), u.get("prompt_tokens")),
+            &mut cache_invalid,
         );
-        sample(
-            &[u.get("total_tokens")],
-            &mut s.total_tokens,
-            &mut s.invalid,
+        let output = sample(
+            &pair(u.get("output_tokens"), u.get("completion_tokens")),
+            &mut invalid,
         );
-        sample(
+        let total = sample(&[u.get("total_tokens")], &mut invalid);
+        // 正输入不可能同时零命中、零未命中。只忽略该对占位，保留其他来源。
+        let hit = u.get("prompt_cache_hit_tokens");
+        let miss = u.get("prompt_cache_miss_tokens");
+        let (hit, miss) = if input.or(self.counts.input_tokens).is_some_and(|n| n > 0)
+            && hit.and_then(|v| v.as_u64()) == Some(0)
+            && miss.and_then(|v| v.as_u64()) == Some(0)
+        {
+            (None, None)
+        } else {
+            (hit, miss)
+        };
+        let read = sample(
             &[
-                u.get("prompt_cache_hit_tokens"),
+                hit,
                 u.pointer("/prompt_tokens_details/cached_tokens"),
                 u.pointer("/input_tokens_details/cached_tokens"),
                 u.get("cache_read_input_tokens"),
+                u.get("cache_read_tokens"),
+                u.get("cached_tokens"),
             ],
-            &mut s.cache_read_tokens,
-            &mut s.invalid,
+            &mut cache_invalid,
         );
-        sample(
+        let write = sample(
             &[
                 u.get("cache_creation_input_tokens"),
                 u.pointer("/input_tokens_details/cache_write_tokens"),
                 u.pointer("/prompt_tokens_details/cache_write_tokens"),
+                u.get("cache_write_tokens"),
+                u.get("cache_creation_tokens"),
             ],
-            &mut s.cache_write_tokens,
-            &mut s.invalid,
+            &mut cache_invalid,
         );
-        sample(
-            &[u.get("prompt_cache_miss_tokens")],
-            &mut s.cache_miss_tokens,
-            &mut s.invalid,
-        );
-        sample(
+        let miss = sample(&[miss, u.get("cache_miss_tokens")], &mut cache_invalid);
+        let reasoning = sample(
             &[
                 u.pointer("/completion_tokens_details/reasoning_tokens"),
                 u.pointer("/output_tokens_details/reasoning_tokens"),
                 u.get("reasoning_tokens"),
             ],
-            &mut s.reasoning_tokens,
-            &mut s.invalid,
+            &mut invalid,
         );
+        let s = &mut self.counts;
+        if s.incomplete && (input.is_none() || cache_invalid) {
+            return;
+        }
+        // 全零明细与正总量矛盾：只保留总量或前面已采集的有效帧。
+        // 不让尾帧的占位值把已知用量抹掉，也不把未知分母当成 0。
+        if !invalid
+            && !cache_invalid
+            && input == Some(0)
+            && output == Some(0)
+            && [read, write, miss, reasoning]
+                .into_iter()
+                .flatten()
+                .all(|n| n == 0)
+            && [total, s.total_tokens, s.input_tokens, s.output_tokens]
+                .into_iter()
+                .flatten()
+                .any(|n| n > 0)
+        {
+            if total.is_some_and(|n| n > 0) {
+                s.total_tokens = total;
+            }
+            return;
+        }
+        s.incomplete = false;
+        self.cache_invalid |= cache_invalid;
+        s.invalid |= invalid;
+        s.input_tokens = input.or(s.input_tokens);
+        s.output_tokens = output.or(s.output_tokens);
+        s.total_tokens = total.or(s.total_tokens);
+        s.cache_read_tokens = read.or(s.cache_read_tokens);
+        s.cache_write_tokens = write.or(s.cache_write_tokens);
+        s.cache_miss_tokens = miss.or(s.cache_miss_tokens);
+        s.reasoning_tokens = reasoning.or(s.reasoning_tokens);
     }
 
     fn finish(self) -> RequestUsage {
         let mut s = self.counts;
+        let mut cache_invalid = self.cache_invalid;
         if s.incomplete {
             return RequestUsage {
                 incomplete: true,
+                ..Default::default()
+            };
+        }
+        // 分帧时正总量可能在零明细之后才到达。
+        if !s.invalid
+            && !cache_invalid
+            && s.total_tokens.is_some_and(|n| n > 0)
+            && s.input_tokens == Some(0)
+            && s.output_tokens == Some(0)
+            && [
+                s.cache_read_tokens,
+                s.cache_write_tokens,
+                s.cache_miss_tokens,
+                s.reasoning_tokens,
+            ]
+            .into_iter()
+            .flatten()
+            .all(|n| n == 0)
+        {
+            return RequestUsage {
+                total_tokens: s.total_tokens,
                 ..Default::default()
             };
         }
@@ -286,11 +379,12 @@ impl UsageSamples {
             if let Some(plain) = s.input_tokens {
                 s.input_tokens = add(plain, s.cache_read_tokens.unwrap_or_default())
                     .and_then(|n| add(n, s.cache_write_tokens.unwrap_or_default()));
-                s.invalid |= s.input_tokens.is_none();
+                cache_invalid |= s.input_tokens.is_none();
             }
         } else if let (Some(hit), Some(miss)) = (s.cache_read_tokens, s.cache_miss_tokens) {
             let input = add(hit, miss);
-            s.invalid |= input.is_none() || (s.input_tokens.is_some() && input != s.input_tokens);
+            cache_invalid |=
+                input.is_none() || (s.input_tokens.is_some() && input != s.input_tokens);
             s.input_tokens = s.input_tokens.or(input);
         }
         if let (Some(input), Some(output)) = (s.input_tokens, s.output_tokens) {
@@ -299,28 +393,29 @@ impl UsageSamples {
             s.total_tokens = s.total_tokens.or(total);
         }
         if let Some(total) = s.total_tokens {
-            s.invalid |= s.input_tokens.is_some_and(|n| n > total)
-                || s.output_tokens.is_some_and(|n| n > total);
+            cache_invalid |= s.input_tokens.is_some_and(|n| n > total);
+            s.invalid |= s.output_tokens.is_some_and(|n| n > total);
         }
         if let Some(output) = s.output_tokens {
             s.invalid |= s.reasoning_tokens.is_some_and(|n| n > output);
         }
         if let Some(input) = s.input_tokens {
-            s.invalid |= s.cache_miss_tokens.is_some_and(|n| n > input)
+            cache_invalid |= s.cache_miss_tokens.is_some_and(|n| n > input)
                 || s.cache_write_tokens.is_some_and(|n| n > input);
             if let Some(read) = s.cache_read_tokens {
                 let miss = input.checked_sub(read);
-                s.invalid |= miss.is_none()
+                cache_invalid |= miss.is_none()
                     || s.cache_write_tokens
                         .zip(miss)
                         .is_some_and(|(write, remaining)| write > remaining)
                     || (s.cache_miss_tokens.is_some() && miss != s.cache_miss_tokens);
                 s.cache_miss_tokens = s.cache_miss_tokens.or(miss);
-                if !s.invalid && input > 0 {
+                if !cache_invalid && input > 0 {
                     s.cache_hit_rate = Some(read as f64 / input as f64);
                 }
             }
         }
+        s.invalid |= cache_invalid;
         s
     }
 }
@@ -368,6 +463,7 @@ impl UsageCollector {
 
     fn discard_oversized(&mut self) {
         self.multiline.clear();
+        self.samples.cache_invalid = false;
         self.samples.counts = RequestUsage {
             incomplete: true,
             ..Default::default()
@@ -452,6 +548,106 @@ impl UsageCollector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compatible_protocols_preserve_nonzero_aliases() {
+        let body = r#"{"usage":{"input_tokens":0,"output_tokens":0,"prompt_tokens":2000,"completion_tokens":248,"total_tokens":2248,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":0,"prompt_tokens_details":{"cached_tokens":1800},"reasoning_tokens":0,"completion_tokens_details":{"reasoning_tokens":128}}}"#;
+        for protocol in ["chat_completions", "deepseek", "unknown"] {
+            let u = extract_request_usage(body, protocol);
+            assert_eq!(u.input_tokens, Some(2000));
+            assert_eq!(u.output_tokens, Some(248));
+            assert_eq!(u.reasoning_tokens, Some(128));
+            assert_eq!(u.cache_miss_tokens, Some(200));
+            assert_eq!(u.cache_hit_rate, Some(0.9));
+            assert!(!u.invalid);
+        }
+    }
+
+    #[test]
+    fn nested_usage_takes_precedence_over_wrapper_placeholders() {
+        let responses = r#"data: {"usage":{"total_tokens":0},"response":{"usage":{"input_tokens":100,"output_tokens":5,"input_tokens_details":{"cached_tokens":80,"cache_write_tokens":10},"output_tokens_details":{"reasoning_tokens":3}}}}"#;
+        let messages = concat!(
+            r#"{"usage":{"total_tokens":0},"message":{"usage":{"input_tokens":10,"cache_creation_input_tokens":10,"cache_read_input_tokens":80}}}"#,
+            "\n",
+            r#"{"usage":{"output_tokens":5}}"#,
+        );
+        for (body, protocol) in [(responses, "responses"), (messages, "anthropic")] {
+            let u = extract_request_usage(body, protocol);
+            assert_eq!(u.total_tokens, Some(105));
+            assert_eq!(u.cache_write_tokens, Some(10));
+            assert_eq!(u.cache_hit_rate, Some(0.8));
+            assert!(!u.invalid);
+        }
+    }
+
+    #[test]
+    fn placeholder_summary_is_not_a_zero_measurement() {
+        let empty = r#"{"usage":{"input_tokens":0,"output_tokens":0,"total_tokens":2248,"cached_tokens":0,"cache_miss_tokens":0,"reasoning_tokens":0}}"#;
+        let only = extract_request_usage(empty, "responses");
+        assert_eq!(
+            only,
+            RequestUsage {
+                total_tokens: Some(2248),
+                ..Default::default()
+            }
+        );
+        let valid = r#"{"usage":{"input_tokens":2000,"output_tokens":248,"cache_read_tokens":1800,"cache_write_tokens":100,"reasoning_tokens":128}}"#;
+        let stream = format!("data: {valid}\n\ndata: {empty}\n\n");
+        let u = extract_request_usage(&stream, "responses");
+        assert_eq!(u, extract_request_usage(valid, "responses"));
+        assert_eq!(u.cache_write_tokens, Some(100));
+        assert_eq!(u.cache_hit_rate, Some(0.9));
+        let zero = extract_request_usage(
+            r#"{"usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}"#,
+            "responses",
+        );
+        assert_eq!(zero.input_tokens, Some(0));
+        assert_eq!(zero.output_tokens, Some(0));
+        assert!(!zero.invalid);
+    }
+
+    #[test]
+    fn zero_wrappers_and_split_placeholders_do_not_hide_details() {
+        let wrapped = r#"{"usage":{"prompt_tokens":0,"completion_tokens":0},"response":{"usage":{"input_tokens":100,"output_tokens":10,"cached_tokens":60}}}"#;
+        let tail = r#"{"usage":{"prompt_tokens":100,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":0}}"#;
+        let u = extract_request_usage(&format!("{wrapped}\n{tail}"), "chat_completions");
+        assert_eq!(u.cache_hit_rate, Some(0.6));
+        assert_eq!(u.total_tokens, Some(110));
+        assert_eq!(
+            extract_request_usage(tail, "chat_completions").cache_hit_rate,
+            None
+        );
+        let split = concat!(
+            r#"{"usage":{"prompt_tokens":0,"completion_tokens":0}}"#,
+            "\n",
+            r#"{"usage":{"total_tokens":110}}"#,
+        );
+        let only = extract_request_usage(split, "chat_completions");
+        assert_eq!(
+            only,
+            RequestUsage {
+                total_tokens: Some(110),
+                ..Default::default()
+            }
+        );
+        let nested = r#"{"usage":{"prompt_tokens":0,"completion_tokens":0},"response":{"usage":{"total_tokens":110}}}"#;
+        assert_eq!(extract_request_usage(nested, "chat_completions"), only);
+    }
+
+    #[test]
+    fn cache_validation_is_independent_of_output() {
+        let u = extract_request_usage(
+            r#"{"usage":{"prompt_tokens":50,"completion_tokens":5,"reasoning_tokens":10,"cached_tokens":35}}"#,
+            "chat_completions",
+        );
+        assert!(u.invalid);
+        assert_eq!(u.cache_hit_rate, Some(0.7));
+        let bad = extract_request_usage(
+            r#"{"usage":{"input_tokens":100,"prompt_tokens":40,"cached_tokens":35}}"#,
+            "responses",
+        );
+        assert!(bad.invalid && bad.cache_hit_rate.is_none());
+    }
 
     #[test]
     fn chat_cache_aliases_and_reasoning() {

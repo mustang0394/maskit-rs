@@ -1099,6 +1099,36 @@ async fn request_harness() -> Harness {
         if req.method() == "GET" { return "ok".into_response(); }
         let body = axum::body::to_bytes(req.into_body(), 65536).await.unwrap();
         let input:serde_json::Value=serde_json::from_slice(&body).unwrap();
+        if input["model"] == "usage-demo" {
+            let stream = input["stream"] == true;
+            let usage = if input.get("input").is_some() {
+                serde_json::json!({"input_tokens":2000,"output_tokens":248,
+                    "input_tokens_details":{"cached_tokens":1800,"cache_write_tokens":100},
+                    "output_tokens_details":{"reasoning_tokens":128}})
+            } else if input.get("max_tokens").is_some() {
+                serde_json::json!({"input_tokens":100,"cache_read_input_tokens":1800,
+                    "cache_creation_input_tokens":100,"output_tokens":248})
+            } else {
+                serde_json::json!({"prompt_tokens":2000,"completion_tokens":248,
+                    "input_tokens":0,"output_tokens":0,"total_tokens":2248,
+                    "prompt_cache_hit_tokens":1800,"prompt_cache_miss_tokens":200})
+            };
+            if !stream {
+                return axum::Json(serde_json::json!({"usage":usage})).into_response();
+            }
+            let body = if input.get("input").is_some() {
+                format!("data: {}\n\n", serde_json::json!({"type":"response.completed","response":{"usage":usage}}))
+            } else if input.get("max_tokens").is_some() {
+                let mut start = usage;
+                start["output_tokens"] = 0.into();
+                format!("data: {}\n\ndata: {}\n\n",
+                    serde_json::json!({"type":"message_start","message":{"usage":start}}),
+                    serde_json::json!({"type":"message_delta","usage":{"output_tokens":248}}))
+            } else {
+                format!("data: {}\n\ndata: [DONE]\n\n", serde_json::json!({"choices":[],"usage":usage}))
+            };
+            return ([("content-type", "text/event-stream")], body).into_response();
+        }
         if input["stream"]==true {
             let event = concat!(
                 r#"data: {"choices":[{"delta":{"content":"stream reply"}}]}"#, "\n\n",
@@ -1117,6 +1147,60 @@ async fn request_harness() -> Harness {
     h.state.config.update(cfg);
     h.state.rebuild_runtime();
     h
+}
+
+#[tokio::test]
+async fn request_usage_across_protocols_and_log_endpoints() {
+    let h = request_harness().await;
+    for stream in [false, true] {
+        for path in ["/v1/chat/completions", "/v1/responses", "/v1/messages"] {
+            let mut body = serde_json::json!({"model":"usage-demo", "stream":stream});
+            if path == "/v1/responses" {
+                body["input"] = "hello".into();
+            } else {
+                body["messages"] = serde_json::json!([{"role":"user","content":"hello"}]);
+                if path == "/v1/messages" {
+                    body["max_tokens"] = 512.into();
+                }
+            }
+            let result = h.req("POST", path, false, Some(&body.to_string())).await;
+            assert_eq!(result.0, StatusCode::OK);
+        }
+    }
+    assert!(h.state.event_store.as_ref().unwrap().sync());
+    let (_, page) = h.json("GET", "/console/api/requests", None).await;
+    let rows = page["requests"].as_array().unwrap();
+    assert_eq!(rows.len(), 6);
+    let (_, export) = h
+        .json("GET", "/console/api/requests/export?cache=hit", None)
+        .await;
+    assert_eq!(export["count"], 6);
+    for row in rows {
+        let usage = &row["usage"];
+        assert_eq!(usage["total_tokens"], 2248, "{}", row["protocol"]);
+        assert_eq!(usage["input_tokens"], 2000);
+        assert_eq!(usage["output_tokens"], 248);
+        assert_eq!(usage["cache_read_tokens"], 1800);
+        assert_eq!(usage["cache_miss_tokens"], 200);
+        assert_eq!(usage["cache_hit_rate"], 0.9);
+        assert_eq!(usage["invalid"], false);
+        if row["protocol"] != "chat_completions" {
+            assert_eq!(usage["cache_write_tokens"], 100);
+        }
+        if row["protocol"] == "responses" {
+            assert_eq!(usage["reasoning_tokens"], 128);
+        }
+        let url = format!("/console/api/requests/detail?id={}", row["id"]);
+        let (_, detail) = h.json("GET", &url, None).await;
+        assert_eq!(&detail["request"]["usage"], usage);
+        let entry = export["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == row["id"])
+            .unwrap();
+        assert_eq!(&entry["usage"], usage);
+    }
 }
 
 #[tokio::test]
