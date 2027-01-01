@@ -6,6 +6,24 @@ use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExten
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+#[derive(Default, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ThinkingSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget_tokens: Option<u64>,
+}
+
+pub(crate) fn valid_effort_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 24
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RequestSummary {
@@ -17,6 +35,8 @@ pub struct RequestSummary {
     pub path: String,
     pub model: String,
     pub protocol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<ThinkingSummary>,
     pub http_status: u16,
     pub state: String,
     pub action: String,
@@ -48,6 +68,7 @@ pub struct RequestFilter {
     pub protocol: Option<String>,
     pub stream: Option<bool>,
     pub cache: Option<String>,
+    pub thinking: Option<String>,
     pub masked: Option<bool>,
     pub unresolved: Option<bool>,
     pub warned: Option<bool>,
@@ -246,6 +267,35 @@ fn page(conn: &Connection, f: &RequestFilter, limit: usize) -> Result<Vec<Reques
         sql.push_str(" AND json_extract(payload,'$.usage.cache_hit_rate')");
         sql.push_str(cache);
     }
+    if let Some(raw) = f
+        .thinking
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match raw {
+            "未指定" => sql.push_str(
+                " AND json_extract(payload, '$.thinking.effort') IS NULL \
+                 AND json_extract(payload, '$.thinking.mode') IS NULL \
+                 AND json_extract(payload, '$.thinking.budget_tokens') IS NULL",
+            ),
+            "关闭" => sql.push_str(" AND json_extract(payload, '$.thinking.mode') = 'disabled'"),
+            "自适应" => {
+                sql.push_str(" AND json_extract(payload, '$.thinking.mode') = 'adaptive'")
+            }
+            "按预算" => {
+                sql.push_str(" AND json_extract(payload, '$.thinking.budget_tokens') IS NOT NULL")
+            }
+            effort => {
+                let normalized = effort.to_ascii_lowercase();
+                if !valid_effort_token(&normalized) {
+                    return Err("invalid thinking filter".into());
+                }
+                sql.push_str(" AND json_extract(payload, '$.thinking.effort') = ?");
+                args.push(Value::Text(normalized));
+            }
+        }
+    }
     if let Some(q) = f.q.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
         // 仅按需读取关联的事件。EXISTS 使同一请求即使命中多条事件也只返回一次。
         let p = args.len() + 1;
@@ -423,6 +473,23 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn summary_thinking_optional_backward_compat() {
+        let old: RequestSummary = serde_json::from_str(r#"{"request_id":"r-old"}"#).unwrap();
+        assert!(old.thinking.is_none());
+        let encoded = serde_json::to_value(&old).unwrap();
+        assert!(encoded.get("thinking").is_none(), "None thinking omitted");
+
+        let mut s = old;
+        s.thinking = Some(ThinkingSummary {
+            effort: Some("high".into()),
+            ..Default::default()
+        });
+        let encoded = serde_json::to_value(&s).unwrap();
+        assert_eq!(encoded["thinking"]["effort"], "high");
+        assert!(encoded["thinking"].get("mode").is_none());
+    }
+
     #[test]
     fn full_queue_keeps_finish_after_start_and_older_barrier() {
         let dir = tempfile::tempdir().unwrap();

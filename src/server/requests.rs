@@ -22,6 +22,13 @@ async fn query(
         Ok(Err(e)) if e == "generation_mismatch" => {
             error_response(StatusCode::CONFLICT, "generation_mismatch")
         }
+        Ok(Err(e)) if e.starts_with("invalid thinking filter") => error_response(
+            StatusCode::BAD_REQUEST,
+            "思考筛选无效：支持 high 等等级，或 关闭 / 自适应 / 按预算 / 未指定",
+        ),
+        Ok(Err(e)) if e == "invalid cache filter" => {
+            error_response(StatusCode::BAD_REQUEST, "缓存筛选值无效")
+        }
         _ => error_response(StatusCode::INTERNAL_SERVER_ERROR, "request_query_failed"),
     }
 }
@@ -113,6 +120,7 @@ pub(super) async fn export(
                     "request_bytes",
                     "response_bytes",
                     "usage",
+                    "thinking",
                 ] {
                     if let Some(v) = row.get(key) {
                         safe[key] = v.clone();

@@ -1343,11 +1343,14 @@
 
   function cacheStats(r) {
     const u = r.usage || {};
-    if (u.incomplete) return { label: '采集不完整' };
+    const pack = (label, shortLabel, tone, note = '', title = '') => ({
+      label, shortLabel, tone, note, title: title || `缓存命中率：${label}${note ? `（${note}）` : ''}`,
+    });
+    if (u.incomplete) return pack('采集不完整', '—', 'muted', '', '缓存命中率：采集不完整');
     const input = u.input_tokens, read = u.cache_read_tokens, write = u.cache_write_tokens;
     const output = u.output_tokens, miss = u.cache_miss_tokens, total = u.total_tokens;
     const rate = u.cache_hit_rate ?? (input > 0 && read != null ? read / input : null);
-    const bad = note => ({ label: '数据异常', note });
+    const bad = note => pack('数据异常', '异常', 'warn', note, `缓存命中率数据异常：${note}`);
     if ([input, read, write, miss].some(n => n != null && (!Number.isFinite(n) || n < 0))
         || (rate != null && (!Number.isFinite(rate) || rate < 0 || rate > 1))) {
       return bad('输入或缓存计数超出有效范围');
@@ -1366,34 +1369,83 @@
     }
     // 后端单独验证缓存率；不可用异常的原始计数自行推算。
     if (u.invalid && u.cache_hit_rate == null) return bad(note);
-    if (input === 0) return { label: '不适用', note };
+    if (input === 0) return pack('不适用', '—', 'muted', note, '缓存命中率：不适用（输入 Token 为 0）');
     if (rate == null) {
-      if (pendingRequest(r)) return { label: '等待响应', note };
-      if (r.state === 'incomplete' || r.request_id?.startsWith('legacy-')) return { label: '未采集', note };
-      return { label: total != null && input == null && output == null ? '明细未提供' : '未提供', note };
+      if (pendingRequest(r)) return pack('等待响应', '—', 'muted', note, '缓存命中率：等待上游响应');
+      if (r.state === 'incomplete' || r.request_id?.startsWith('legacy-')) {
+        return pack('未采集', '—', 'muted', note, '缓存命中率：未采集（旧数据或无缓存记录）');
+      }
+      const label = total != null && input == null && output == null ? '明细未提供' : '未提供';
+      return pack(label, '—', 'muted', note, `缓存命中率：${label}（上游未提供缓存明细）`);
     }
-    return { rate, label: (rate * 100).toFixed(1) + '%', note };
+    const pct = (rate * 100).toFixed(1) + '%';
+    return { rate, label: pct, shortLabel: pct, tone: 'accent', note, title: `缓存命中率：${pct}（上游缓存读取 Token ÷ 总输入 Token）` };
+  }
+
+  function thinkingSummary(r) {
+    const t = r && r.thinking;
+    if (!t || typeof t !== 'object') return null;
+    const mode = typeof t.mode === 'string' ? t.mode : '';
+    const effort = typeof t.effort === 'string' && t.effort ? t.effort : '';
+    const budget = Number.isFinite(t.budget_tokens) ? t.budget_tokens : null;
+    if (!effort && !mode && budget == null) return null;
+    const finish = (info, extraParts = []) => {
+      const extraText = extraParts.join(' · ');
+      return {
+        ...info,
+        extraText,
+        title: `${info.title}${extraText ? ` · 附带参数：${extraText}` : ''}`,
+      };
+    };
+    if (mode === 'disabled') {
+      const extras = [effort ? `effort=${effort}` : '', budget != null ? `预算 ${tokens(budget)}` : ''].filter(Boolean);
+      return finish({ chip: '思考 关闭', label: '关闭（disabled）', source: 'thinking.type', title: '思考模式：关闭（thinking.type = disabled）' }, extras);
+    }
+    if (effort) {
+      const adaptive = mode === 'adaptive';
+      const source = r.protocol === 'responses' ? 'reasoning.effort' : r.protocol === 'anthropic' ? 'output_config.effort' : 'reasoning_effort';
+      return finish({
+        chip: `思考 ${effort}`,
+        label: adaptive ? `${effort} · 自适应` : effort,
+        source,
+        title: `思考等级：${effort}${adaptive ? '（自适应模式）' : ''} · 来源 ${source}`,
+      }, budget != null ? [`预算 ${tokens(budget)}`] : []);
+    }
+    if (mode === 'adaptive') {
+      return finish({ chip: '思考 自适应', label: '自适应（adaptive）', source: 'thinking.type', title: '思考模式：自适应（未指定具体等级）' },
+        budget != null ? [`预算 ${tokens(budget)}`] : []);
+    }
+    if (budget != null) {
+      return finish({ chip: `思考预算 ${compactTokens(budget)}`, label: `预算 ${tokens(budget)} tokens`, source: 'budget_tokens', title: `思考预算：${tokens(budget)} tokens（来自 budget_tokens 或 thinking_budget）` });
+    }
+    if (mode === 'enabled') {
+      return finish({ chip: '思考 开启', label: '已开启（enabled）', source: 'thinking.type', title: '思考模式：开启（thinking.type = enabled）' });
+    }
+    return finish({ chip: `思考 ${mode}`, label: mode, source: 'thinking.type', title: `思考模式：${mode}` });
   }
 
   function requestRowHtml(r) {
     const u = r.usage || {};
     const stats = cacheStats(r);
+    const think = thinkingSummary(r);
     const facts = [r.action === 'MASK' ? `脱敏 ${tokens(r.mask_count)} · 还原 ${tokens(r.restore_count)}` : esc(r.action),
       r.stream ? '流式' : '', r.unresolved_count ? `未还原 ${tokens(r.unresolved_count)}` : '',
       r.warning_count ? `告警 ${tokens(r.warning_count)}` : ''].filter(Boolean);
+    const cacheCls = stats.tone === 'muted' ? ' is-muted' : stats.tone === 'warn' ? ' is-warn' : '';
     return `<button class="lrow ${r.id === log.sel ? 'active' : ''}" data-log-id="${esc(r.id)}" aria-current="${r.id === log.sel}">
       <span class="lrow-top">${requestStatus(r)}<span class="lrow-model">${esc(r.model || r.protocol)}</span>
         <span class="lrow-time">${fmtTs(r.started_at).slice(5)}</span></span>
       <span class="lrow-path">${esc(r.method)} ${esc(r.path)}</span>
       <span class="req-numbers"><span>↑ ${compactTokens(u.input_tokens)}</span><span>↓ ${compactTokens(u.output_tokens)}</span>
-        <span class="req-cache">缓存 ${stats.label}</span><span>${latency(r.duration_ms)}</span></span>
-      <span class="req-facts ${r.warning_count || r.unresolved_count ? 'lrow-flag' : ''}">${facts.join(' · ')}</span>
+        <span class="req-cache${cacheCls}" title="${esc(stats.title)}">缓存 ${esc(stats.shortLabel)}</span><span>${latency(r.duration_ms)}</span></span>
+      <span class="req-meta-line">${think ? `<span class="thinking-chip" title="${esc(think.title)}" aria-label="${esc(think.title)}">${esc(think.chip)}</span>` : ''}<span class="req-facts ${r.warning_count || r.unresolved_count ? 'lrow-flag' : ''}">${facts.join(' · ')}</span></span>
     </button>`;
   }
 
   function usageHtml(r) {
     const u = r.usage || {};
     const stats = cacheStats(r);
+    const think = thinkingSummary(r);
     const read = u.cache_read_tokens, write = u.cache_write_tokens, input = u.input_tokens;
     const legend = [];
     let bar = '';
@@ -1413,13 +1465,18 @@
     }
     return `<div class="req-usage">
       <div class="req-totals"><div>Token 用量<strong>${tokens(u.total_tokens)}</strong></div>
-        <div title="上游缓存读取 Token ÷ 总输入 Token">缓存命中率<strong class="req-cache">${stats.label}</strong></div>
+        <div title="${esc(stats.rate != null ? '上游缓存读取 Token ÷ 总输入 Token' : stats.title)}">缓存命中率<strong class="req-cache ${stats.tone === 'muted' ? 'is-text-muted' : stats.tone === 'warn' ? 'is-text-warn' : ''}">${stats.label}</strong></div>
       </div>
       ${bar ? `<div class="cache-bar" aria-hidden="true">${bar}</div>` : ''}
       ${stats.note ? `<div class="req-legend warn-text">${esc(stats.note)}</div>` : ''}
       <div class="req-legend">${legend.join('')}</div>
       <div class="req-legend"><span>输入 ${tokens(input)}</span><span>输出 ${tokens(u.output_tokens)}</span>
-        <span>推理 ${tokens(u.reasoning_tokens)}</span></div>
+        <span>推理 Token ${tokens(u.reasoning_tokens)}</span></div>
+      <div class="req-think-row">
+        <span class="req-think-label">思考设置</span>
+        <strong class="thinking-chip ${think ? '' : 'is-muted'}" title="${esc(think ? think.title : '未传思考参数，跟随模型 / 上游默认')}">${esc(think ? think.label : '未指定')}</strong>
+        <span class="think-source hint">${think ? `来源 <code>${esc(think.source)}</code>${think.extraText ? ` · 另含 ${esc(think.extraText)}` : ''}` : '跟随模型 / 上游默认'}</span>
+      </div>
     </div>`;
   }
 
@@ -1730,7 +1787,7 @@
     return parts.join('');
   }
 
-  const requestFields = ['state', 'model', 'protocol', 'stream', 'cache', 'masked', 'unresolved', 'warned', 'from', 'to'];
+  const requestFields = ['state', 'model', 'protocol', 'stream', 'cache', 'thinking', 'masked', 'unresolved', 'warned', 'from', 'to'];
   const requestField = key => $('request' + key[0].toUpperCase() + key.slice(1));
   function requestParams(query = log.q) {
     const params = [];
@@ -1775,6 +1832,7 @@
     $('eventMode').setAttribute('aria-pressed', String(!requests));
     $('requestState').hidden = $('requestMore').hidden = !requests;
     $('requestFilters').hidden = true;
+    $('requestMore').closest('.panel-flush')?.classList.remove('filters-open');
     $('requestMore').setAttribute('aria-expanded', 'false');
     $('logType').hidden = requests;
     $('logSearch').placeholder = requests ? '搜索请求' : '搜索 路径 / 模型 / 原文 / 占位符';
@@ -1786,6 +1844,7 @@
   $('requestMore').addEventListener('click', () => {
     const panel = $('requestFilters');
     panel.hidden = !panel.hidden;
+    $('requestMore').closest('.panel-flush')?.classList.toggle('filters-open', !panel.hidden);
     $('requestMore').setAttribute('aria-expanded', String(!panel.hidden));
   });
   requestFields.forEach(k => requestField(k).addEventListener('change', resetLogs));

@@ -239,6 +239,7 @@ pub fn mask_tree(
             // 注意：形态豁免**优先于业务区**（in_business —— 编码载荷无论落在
             // 工具参数还是普通字段，规则扫描都无收益），这是有意为之的例外。
             if super::exemptions::leaf_exempt(key, parent, in_business)
+                || super::exemptions::thinking_string_value_exempt(path)
                 || super::blob::is_skippable_str(s, &ctx.blob)
             {
                 return Ok(obj.clone());
@@ -279,7 +280,12 @@ pub fn mask_tree(
         Value::Array(arr) => {
             let mut out = Vec::with_capacity(arr.len());
             for v in arr {
-                out.push(mask_tree(v, ctx, key, parent, path, depth + 1, changed)?);
+                // 数组不对应真实 JSON 键：压入空字符串边界标记（空 String 不分配堆内存），
+                // 使 reasoning[].effort / reasoning_effort[] 不会匹配顶层协议路径。
+                path.push(String::new());
+                let masked = mask_tree(v, ctx, key, parent, path, depth + 1, changed);
+                path.pop();
+                out.push(masked?);
             }
             Ok(Value::Array(out))
         }
@@ -294,9 +300,11 @@ pub fn mask_tree(
             }
             let mut out = Map::new();
             for (k, v) in map {
-                // 键名脱敏（结构键白名单外一律扫描）
+                // 键名脱敏（结构键白名单与协议顶层/指定容器内思考键之外一律扫描）
                 let mut new_key = k.clone();
-                if !protected_key_names().contains(k.as_str()) {
+                if !protected_key_names().contains(k.as_str())
+                    && !super::exemptions::thinking_key_name_exempt(k, path)
+                {
                     let masked_key = ctx.mask(k);
                     if masked_key != *k {
                         new_key = masked_key;
@@ -608,7 +616,10 @@ pub fn mask_body(raw: &[u8], ctx: &MaskCtx<'_>) -> Result<MaskedBody, String> {
     let obj = body.as_object().ok_or("internal: body not object")?;
     for (k, v) in obj {
         let mut new_key = k.clone();
-        if k != ROOT_WRAP_KEY && !protected_key_names().contains(k.as_str()) {
+        if k != ROOT_WRAP_KEY
+            && !protected_key_names().contains(k.as_str())
+            && !super::exemptions::thinking_key_name_exempt(k, &path)
+        {
             let mk = ctx.mask(k);
             if mk != *k {
                 new_key = mk;
@@ -934,6 +945,73 @@ mod tests {
         fn mask_body(&self, raw: &[u8]) -> MaskedBody {
             mask_body(raw, &self.ctx()).unwrap()
         }
+    }
+
+    #[test]
+    fn thinking_control_strings_survive_custom_words() {
+        let c = Ctx2::new(&[
+            ("high", "CUSTOM"),
+            ("max", "CUSTOM"),
+            ("enabled", "CUSTOM"),
+            ("effort", "KEYMASK"),
+            ("output_config", "KEYMASK"),
+            ("budget_tokens", "KEYMASK"),
+        ]);
+        let chat = c.mask_body(
+            r#"{"model":"m","messages":[{"role":"user","content":"用户说 high 和 max"}],"reasoning_effort":"high"}"#
+                .as_bytes(),
+        );
+        let v: serde_json::Value = serde_json::from_slice(&chat.text.into_bytes()).unwrap();
+        assert_eq!(v["reasoning_effort"], "high");
+        let content = v["messages"][0]["content"].as_str().unwrap();
+        assert!(!content.contains("high") && !content.contains("max"));
+
+        let responses = c.mask_body(
+            br#"{"input":[{"role":"user","content":"high"}],"reasoning":{"effort":"max"}}"#,
+        );
+        let v: serde_json::Value = serde_json::from_slice(&responses.text.into_bytes()).unwrap();
+        assert_eq!(v["reasoning"]["effort"], "max");
+
+        let anthropic = c.mask_body(
+            br#"{"max_tokens":1024,"messages":[{"role":"user","content":"enabled"}],"thinking":{"type":"enabled","budget_tokens":16000},"output_config":{"effort":"max"}}"#,
+        );
+        let v: serde_json::Value = serde_json::from_slice(&anthropic.text.into_bytes()).unwrap();
+        assert_eq!(v["thinking"]["type"], "enabled");
+        assert_eq!(v["thinking"]["budget_tokens"], 16000);
+        assert_eq!(v["output_config"]["effort"], "max");
+        assert!(!v["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("enabled"));
+
+        let nested = c.mask_body(
+            r#"{"model":"m","metadata":{"reasoning_effort":"max","reasoning":{"effort":"high"}},"output_config":{"effort":"max"}}"#
+                .as_bytes(),
+        );
+        let v: serde_json::Value = serde_json::from_slice(&nested.text.into_bytes()).unwrap();
+        assert_eq!(
+            v["output_config"]["effort"], "max",
+            "protocol keys not renamed"
+        );
+        let meta_serialized = serde_json::to_string(&v["metadata"]).unwrap();
+        assert!(
+            !meta_serialized.contains("\"max\"") && !meta_serialized.contains("\"high\""),
+            "metadata lookalike strings must still be masked: {meta_serialized}"
+        );
+
+        let arrays = c.mask_body(
+            r#"{"reasoning":[{"effort":"high"}],"reasoning_effort":["max"],"thinking":{"budget_tokens":16000}}"#.as_bytes(),
+        );
+        let v: serde_json::Value = serde_json::from_slice(&arrays.text.into_bytes()).unwrap();
+        assert_eq!(
+            v["thinking"]["budget_tokens"], 16000,
+            "budget_tokens key protected"
+        );
+        let arr_text = serde_json::to_string(&v).unwrap();
+        assert!(
+            !arr_text.contains("high") && !arr_text.contains("max"),
+            "array values still scanned: {arr_text}"
+        );
     }
 
     #[test]

@@ -547,6 +547,15 @@ pub(super) async fn dispatch(state: SharedState, req: Request) -> Response {
     let protocol = detect::detect_protocol(&path, Some(&parsed.value));
     let model = tree::extract_model(&parsed.value);
     let is_llm_shape = protocol != Protocol::Unknown;
+    if matches!(
+        protocol,
+        Protocol::ChatCompletions | Protocol::Responses | Protocol::Anthropic
+    ) {
+        super::tracking::record_thinking(super::tracking::extract_thinking(
+            &parsed.value,
+            protocol,
+        ));
+    }
 
     // 已路由 + 形态未知 + fail_closed=false → 透传
     if !is_llm_shape && !fail_closed {

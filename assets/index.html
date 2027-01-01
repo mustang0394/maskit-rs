@@ -278,6 +278,8 @@
             <label>协议<input id="requestProtocol" placeholder="全部协议" /></label>
             <label>传输方式<select id="requestStream"><option value="">全部</option><option value="true">流式</option><option value="false">非流式</option></select></label>
             <label>上游缓存<select id="requestCache"><option value="">全部</option><option value="hit">命中</option><option value="miss">未命中</option><option value="unknown">无数据</option></select></label>
+            <label>思考配置<input id="requestThinking" list="thinkingFilterOptions" placeholder="全部，或输入等级" autocomplete="off" spellcheck="false"
+              title="支持自定义等级（如 high），也可选：关闭、自适应、按预算、未指定" /></label>
             <label>发生脱敏<select id="requestMasked"><option value="">全部</option><option value="true">是</option><option value="false">否</option></select></label>
             <label>存在未还原<select id="requestUnresolved"><option value="">全部</option><option value="true">是</option><option value="false">否</option></select></label>
             <label>存在告警<select id="requestWarned"><option value="">全部</option><option value="true">是</option><option value="false">否</option></select></label>
@@ -285,6 +287,18 @@
             <label>结束时间<input id="requestTo" type="datetime-local" step="1" /></label>
             <button class="btn btn-sm" id="requestReset">重置筛选</button>
           </div>
+          <datalist id="thinkingFilterOptions">
+            <option value="high">high · 高</option>
+            <option value="medium">medium · 中</option>
+            <option value="low">low · 低</option>
+            <option value="xhigh">xhigh · 极高</option>
+            <option value="max">max · 最高</option>
+            <option value="minimal">minimal · 极简</option>
+            <option value="关闭">关闭思考（disabled）</option>
+            <option value="自适应">自适应思考（adaptive）</option>
+            <option value="按预算">包含 Token 预算</option>
+            <option value="未指定">未传思考参数</option>
+          </datalist>
         </div>
         <div class="logs-body">
           <div class="logs-list-col">

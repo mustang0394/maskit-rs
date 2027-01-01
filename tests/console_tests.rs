@@ -1150,6 +1150,104 @@ async fn request_harness() -> Harness {
 }
 
 #[tokio::test]
+async fn request_thinking_summary_filter_and_export() {
+    fn assert_filter_rows(filter: &str, rows: &[serde_json::Value]) {
+        for row in rows {
+            let t = &row["thinking"];
+            match filter {
+                "high" | "HIGH" => assert_eq!(t["effort"], "high"),
+                "ultra" => assert_eq!(t["effort"], "ultra"),
+                "low" => assert_eq!(t["effort"], "low"),
+                "medium" => assert_eq!(t["effort"], "medium"),
+                "关闭" => assert_eq!(t["mode"], "disabled"),
+                "自适应" => assert_eq!(t["mode"], "adaptive"),
+                "按预算" => assert_eq!(t["budget_tokens"], 16000),
+                "未指定" => assert!(row.get("thinking").is_none()),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    let h = request_harness().await;
+    let cases: Vec<(&str, serde_json::Value)> = vec![
+        (
+            "/v1/chat/completions",
+            serde_json::json!({"model":"think-demo","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"high"}),
+        ),
+        (
+            "/v1/chat/completions",
+            serde_json::json!({"model":"think-demo","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"ultra"}),
+        ),
+        (
+            "/v1/chat/completions",
+            serde_json::json!({"model":"think-demo","messages":[{"role":"user","content":"hi"}]}),
+        ),
+        (
+            "/v1/responses",
+            serde_json::json!({"model":"think-demo","input":"hi","reasoning":{"effort":"low"}}),
+        ),
+        (
+            "/v1/messages",
+            serde_json::json!({"model":"think-demo","max_tokens":1024,"anthropic_version":"2023-06-01","messages":[{"role":"user","content":"hi"}],"thinking":{"type":"enabled","budget_tokens":16000}}),
+        ),
+        (
+            "/v1/messages",
+            serde_json::json!({"model":"think-demo","max_tokens":1024,"anthropic_version":"2023-06-01","messages":[{"role":"user","content":"hi"}],"thinking":{"type":"disabled"}}),
+        ),
+        (
+            "/v1/messages",
+            serde_json::json!({"model":"think-demo","max_tokens":1024,"anthropic_version":"2023-06-01","messages":[{"role":"user","content":"hi"}],"thinking":{"type":"adaptive"},"output_config":{"effort":"medium"}}),
+        ),
+    ];
+    for (path, body) in &cases {
+        let (status, _) = h.req("POST", path, false, Some(&body.to_string())).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    assert!(h.state.event_store.as_ref().unwrap().sync());
+
+    let enc = |s: &str| {
+        percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string()
+    };
+    let checks: Vec<(&str, usize)> = vec![
+        ("high", 1),
+        ("ultra", 1),
+        ("low", 1),
+        ("未指定", 1),
+        ("关闭", 1),
+        ("自适应", 1),
+        ("按预算", 1),
+        ("medium", 1),
+        ("HIGH", 1),
+    ];
+    for (filter, expected) in checks {
+        let url = format!("/console/api/requests?thinking={}", enc(filter));
+        let (status, page) = h.json("GET", &url, None).await;
+        assert_eq!(status, StatusCode::OK, "filter {filter}");
+        let rows = page["requests"].as_array().unwrap();
+        assert_eq!(rows.len(), expected, "filter {filter}: {rows:?}");
+        assert_filter_rows(filter, rows);
+
+        let export_url = format!("/console/api/requests/export?thinking={}", enc(filter));
+        let (_, export) = h.json("GET", &export_url, None).await;
+        assert_eq!(export["count"], expected as u64, "export filter {filter}");
+        assert_filter_rows(filter, export["requests"].as_array().unwrap());
+    }
+    for bad in ["very%20high", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"] {
+        for ep in [
+            format!("/console/api/requests?thinking={bad}"),
+            format!("/console/api/requests/export?thinking={bad}"),
+        ] {
+            let (status, _) = h.req("GET", &ep, true, None).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "invalid filter must be 400: {ep}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn request_usage_across_protocols_and_log_endpoints() {
     let h = request_harness().await;
     for stream in [false, true] {

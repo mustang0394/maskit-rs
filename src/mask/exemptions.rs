@@ -275,6 +275,34 @@ pub fn skip_numeric_keys() -> &'static HashSet<&'static str> {
     &S
 }
 
+/// 思考控制值的**字符串专用**位置豁免（不供数值分支调用）。
+///
+/// 用根路径精确匹配而非仅看 parent 名：杜绝 `metadata.reasoning_effort` 或
+/// `metadata.reasoning.effort` 这类嵌套业务数据被误豁免；业务容器路径长度也更长。
+pub fn thinking_string_value_exempt(path: &[String]) -> bool {
+    match path {
+        [leaf] => leaf == "reasoning_effort",
+        [container, leaf] => {
+            (leaf == "effort" && matches!(container.as_str(), "reasoning" | "output_config"))
+                || (container == "thinking" && leaf == "type")
+        }
+        _ => false,
+    }
+}
+
+/// 位置化保护思考协议键名不被自定义词改名（仅豁免全局集合尚未覆盖的键）。
+/// `parent_path` 为键所在父对象的根路径（不含当前键）。
+pub fn thinking_key_name_exempt(key: &str, parent_path: &[String]) -> bool {
+    match parent_path {
+        [] => key == "output_config",
+        [container] => {
+            (matches!(container.as_str(), "reasoning" | "output_config") && key == "effort")
+                || (container == "thinking" && key == "budget_tokens")
+        }
+        _ => false,
+    }
+}
+
 /// 对象**键名**白名单：集合内的键永不脱敏，集合外一律当数据键扫描。
 pub fn protected_key_names() -> &'static HashSet<&'static str> {
     static S: once_cell::sync::Lazy<HashSet<&'static str>> = once_cell::sync::Lazy::new(|| {
@@ -504,6 +532,47 @@ pub fn leaf_exempt(key: Option<&str>, parent: Option<&str>, in_business: bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thinking_control_values_exempt_only_in_protocol_positions() {
+        let p = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(thinking_string_value_exempt(&p(&["reasoning_effort"])));
+        assert!(thinking_string_value_exempt(&p(&["reasoning", "effort"])));
+        assert!(thinking_string_value_exempt(&p(&[
+            "output_config",
+            "effort"
+        ])));
+        assert!(thinking_string_value_exempt(&p(&["thinking", "type"])));
+
+        assert!(!thinking_string_value_exempt(&p(&[
+            "metadata",
+            "reasoning_effort"
+        ])));
+        assert!(!thinking_string_value_exempt(&p(&[
+            "metadata",
+            "reasoning",
+            "effort"
+        ])));
+        assert!(!thinking_string_value_exempt(&p(&[
+            "input",
+            "reasoning",
+            "effort"
+        ])));
+        assert!(!leaf_exempt(Some("effort"), Some("reasoning"), false));
+
+        assert!(thinking_key_name_exempt("output_config", &[]));
+        assert!(thinking_key_name_exempt("effort", &p(&["reasoning"])));
+        assert!(thinking_key_name_exempt("budget_tokens", &p(&["thinking"])));
+        assert!(!thinking_key_name_exempt("effort", &p(&["metadata"])));
+        assert!(!thinking_key_name_exempt(
+            "budget_tokens",
+            &p(&["metadata"])
+        ));
+        assert!(!thinking_key_name_exempt(
+            "output_config",
+            &p(&["metadata"])
+        ));
+    }
 
     #[test]
     fn correlation_ids_always_exempt() {

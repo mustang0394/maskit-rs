@@ -1,12 +1,17 @@
 //! 一个代理调用一个上下文。流式响应在 handler 返回之后仍要继续关联事件。
 use super::SharedState;
+use crate::detect::Protocol;
 use crate::store::{
-    db::{requests::RequestSummary, EventStore},
+    db::{
+        requests::{valid_effort_token, RequestSummary, ThinkingSummary},
+        EventStore,
+    },
     events::{now_secs, Event, EventType},
     usage::RequestUsage,
 };
 use axum::{body::Body, extract::Request, response::Response};
 use hyper::body::{Body as HttpBody, Bytes, Frame, SizeHint};
+use serde_json::Value;
 use std::{
     pin::Pin,
     sync::{Arc, Mutex},
@@ -22,6 +27,55 @@ struct ContextData {
 }
 
 tokio::task_local! { static CURRENT: ContextData; }
+
+fn clean_effort(v: &Value) -> Option<String> {
+    let s = v.as_str()?.trim().to_ascii_lowercase();
+    valid_effort_token(&s).then_some(s)
+}
+
+/// 从已解析的客户端请求体提取思考配置（零额外 JSON 解析）。
+/// 只提取当前协议标准字段；未传任何字段时返回 None，不猜测默认等级。
+pub(super) fn extract_thinking(v: &Value, protocol: Protocol) -> Option<ThinkingSummary> {
+    let (effort, mode, budget_tokens) = match protocol {
+        Protocol::ChatCompletions => (v.get("reasoning_effort").and_then(clean_effort), None, None),
+        Protocol::Responses => (
+            v.pointer("/reasoning/effort").and_then(clean_effort),
+            None,
+            None,
+        ),
+        Protocol::Anthropic => {
+            let obj = v.get("thinking").and_then(Value::as_object);
+            let mode = obj
+                .and_then(|o| o.get("type"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|m| matches!(m.as_str(), "enabled" | "disabled" | "adaptive"));
+            let budget = obj
+                .and_then(|o| o.get("budget_tokens"))
+                .and_then(Value::as_u64)
+                .or_else(|| v.get("thinking_budget").and_then(Value::as_u64));
+            (
+                v.pointer("/output_config/effort").and_then(clean_effort),
+                mode,
+                budget,
+            )
+        }
+        Protocol::Unknown => return None,
+    };
+    (effort.is_some() || mode.is_some() || budget_tokens.is_some()).then_some(ThinkingSummary {
+        effort,
+        mode,
+        budget_tokens,
+    })
+}
+
+pub(super) fn record_thinking(thinking: Option<ThinkingSummary>) {
+    if let Some(thinking) = thinking {
+        let _ = CURRENT.try_with(|ctx| {
+            ctx.summary.lock().unwrap().thinking = Some(thinking);
+        });
+    }
+}
 
 pub(super) fn record_usage(usage: RequestUsage) {
     let _ = CURRENT.try_with(|ctx| {
@@ -204,5 +258,90 @@ impl HttpBody for TrackedBody {
             Poll::Pending => {}
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_chat_and_responses_effort() {
+        let chat: Value = serde_json::from_str(r#"{"reasoning_effort":" HIGH "}"#).unwrap();
+        assert_eq!(
+            extract_thinking(&chat, Protocol::ChatCompletions)
+                .unwrap()
+                .effort
+                .as_deref(),
+            Some("high")
+        );
+        let responses: Value = serde_json::from_str(r#"{"reasoning":{"effort":"xHigh"}}"#).unwrap();
+        assert_eq!(
+            extract_thinking(&responses, Protocol::Responses)
+                .unwrap()
+                .effort
+                .as_deref(),
+            Some("xhigh")
+        );
+        assert!(extract_thinking(&chat, Protocol::Unknown).is_none());
+        assert!(extract_thinking(&serde_json::json!({}), Protocol::ChatCompletions).is_none());
+        assert!(extract_thinking(
+            &serde_json::json!({"reasoning_effort": "<script>alert(1)</script>"}),
+            Protocol::ChatCompletions
+        )
+        .is_none());
+        assert!(extract_thinking(
+            &serde_json::json!({"reasoning_effort": "x".repeat(30)}),
+            Protocol::ChatCompletions
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn extract_anthropic_modes_and_budget() {
+        let enabled: Value =
+            serde_json::from_str(r#"{"thinking":{"type":"enabled","budget_tokens":16000}}"#)
+                .unwrap();
+        let t = extract_thinking(&enabled, Protocol::Anthropic).unwrap();
+        assert_eq!(t.mode.as_deref(), Some("enabled"));
+        assert_eq!(t.budget_tokens, Some(16000));
+        assert_eq!(t.effort, None);
+
+        let adaptive: Value = serde_json::from_str(
+            r#"{"thinking":{"type":"adaptive"},"output_config":{"effort":"Max"}}"#,
+        )
+        .unwrap();
+        let t = extract_thinking(&adaptive, Protocol::Anthropic).unwrap();
+        assert_eq!(t.mode.as_deref(), Some("adaptive"));
+        assert_eq!(t.effort.as_deref(), Some("max"));
+
+        let disabled: Value = serde_json::from_str(r#"{"thinking":{"type":"disabled"}}"#).unwrap();
+        let t = extract_thinking(&disabled, Protocol::Anthropic).unwrap();
+        assert_eq!(t.mode.as_deref(), Some("disabled"));
+        assert_eq!(t.budget_tokens, None);
+
+        let zero: Value =
+            serde_json::from_str(r#"{"thinking":{"type":"enabled","budget_tokens":0}}"#).unwrap();
+        assert_eq!(
+            extract_thinking(&zero, Protocol::Anthropic)
+                .unwrap()
+                .budget_tokens,
+            Some(0)
+        );
+        let combined: Value = serde_json::from_str(
+            r#"{"thinking":{"type":"disabled","budget_tokens":8000},"output_config":{"effort":"max"}}"#,
+        )
+        .unwrap();
+        let ct = extract_thinking(&combined, Protocol::Anthropic).unwrap();
+        assert_eq!(ct.mode.as_deref(), Some("disabled"));
+        assert_eq!(ct.effort.as_deref(), Some("max"));
+        assert_eq!(ct.budget_tokens, Some(8000));
+        let fallback: Value = serde_json::from_str(r#"{"thinking_budget":4096}"#).unwrap();
+        assert_eq!(
+            extract_thinking(&fallback, Protocol::Anthropic)
+                .unwrap()
+                .budget_tokens,
+            Some(4096)
+        );
     }
 }
