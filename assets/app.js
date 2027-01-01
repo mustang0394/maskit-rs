@@ -42,14 +42,44 @@
   function fmtMs(v) { return v == null ? '' : Number(v).toFixed(1) + 'ms'; }
 
   let toastTimer = null;
-  function toast(msg, isErr) {
+  function toast(msg, kind) {
+    if (msg === 'unauthorized') return;
     const el = $('toast');
     el.textContent = msg;
-    el.className = 'toast' + (isErr ? ' err' : '');
+    const cls = kind === true ? ' err' : kind === 'warn' ? ' warn' : '';
+    el.className = 'toast' + cls;
     el.hidden = false;
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { el.hidden = true; }, 3200);
+    toastTimer = setTimeout(() => { el.hidden = true; }, kind === true ? 5000 : kind === 'warn' ? 4200 : 3000);
   }
+
+  function fmtNum(v) { return Number(v ?? 0).toLocaleString('zh-CN'); }
+
+  function setServiceStatus(cls, full, short, title) {
+    const el = $('topStatus');
+    el.className = 'status ' + (cls || '');
+    el.querySelector('.status-full').textContent = full;
+    el.querySelector('.status-short').textContent = short || full;
+    el.title = title || full;
+  }
+
+  function setTokenVisible(input, btn, show) {
+    input.type = show ? 'text' : 'password';
+    btn.textContent = show ? '隐藏' : '显示';
+    btn.setAttribute('aria-label', show ? '隐藏令牌' : '显示令牌');
+  }
+
+  // 分组快捷导航只滚动页面，不改 URL hash（避免与页面 hash 路由冲突）。
+  document.addEventListener('click', ev => {
+    const btn = ev.target.closest('.subnav-btn[data-scroll-to]');
+    if (!btn) return;
+    btn.closest('.subnav')?.querySelectorAll('.subnav-btn').forEach(b => {
+      b.classList.toggle('active', b === btn);
+    });
+    const target = $(btn.dataset.scrollTo);
+    const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    target?.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'start' });
+  });
 
   /* ==================== 文本高亮 ==================== */
   // 占位符形态（与引擎一致）：标签 1-12 位 [A-Za-z0-9_]，后缀 6 位辅音或留存 hex6。
@@ -129,6 +159,7 @@
   async function downloadFile(path, fallbackName, btn) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 120000);
+    const reqToken = TOKEN;
     const old = btn ? btn.textContent : '';
     if (btn) { btn.disabled = true; btn.textContent = '导出中…'; }
     try {
@@ -137,8 +168,8 @@
         signal: ctrl.signal,
       });
       if (res.status === 401) {
-        showLogin('令牌无效或已过期，请重新输入');
-        return; // 不再抛错：否则会在登录框之外再弹一条英文 toast
+        if (reqToken === TOKEN) showLogin('令牌无效或已过期，请重新输入');
+        return;
       }
       if (!res.ok) {
         let msg = res.status + ' ' + res.statusText;
@@ -176,19 +207,25 @@
   function emptyBox(text) { return `<div class="d-empty">${esc(text)}</div>`; }
 
   /* ==================== API ==================== */
+  let tokenSaving = false;
   async function api(path, opts) {
     // 必须带超时：上游卡住时，展开日志详情等操作会永久停在「加载中…」
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), API_TIMEOUT_MS);
+    const reqToken = TOKEN;
     try {
       const res = await fetch(API + path, Object.assign({
         headers: Object.assign({ 'Content-Type': 'application/json' },
-          TOKEN ? { Authorization: 'Bearer ' + TOKEN } : {}),
+          reqToken ? { Authorization: 'Bearer ' + reqToken } : {}),
         signal: ctrl.signal,
       }, opts || {}));
       if (res.status === 401) {
-        showLogin('令牌无效或已过期，请重新输入');
-        return; // 不再抛错：否则会在登录框之外再弹一条英文 toast
+        const isTokenSavePost = path === '/config' && opts?.method === 'POST';
+        // 令牌轮换 POST 尚未返回时，其他带旧令牌的请求收到 401 属正常过渡，不登出当前会话。
+        if (reqToken === TOKEN && !(tokenSaving && !isTokenSavePost)) {
+          showLogin('令牌无效或已过期，请重新输入');
+        }
+        throw Object.assign(new Error('unauthorized'), { status: 401 });
       }
       if (!res.ok) {
         let msg = res.status + ' ' + res.statusText;
@@ -218,10 +255,15 @@
     $('app').hidden = true;
     settingsDirty = allowDirty = false;
     settingsRevision++;
-    $('panelToken').type = 'password';
-    $('btnToggleToken').textContent = '显示';
-    $('btnToggleToken').setAttribute('aria-label', '显示令牌');
-    $('saveMsg').classList.remove('dirty');
+    settingsBusy = false;
+    settingsSaving = false;
+    tokenSaving = false;
+    settingsLoaded = false;
+    syncSettingsControls();
+    setTokenVisible($('panelToken'), $('btnToggleToken'), false);
+    setTokenVisible($('tokenInput'), $('btnToggleLoginToken'), false);
+    setServiceStatus('', '连接中…', '连接中', '请使用访问令牌登录');
+    $('saveMsg').textContent = '';
     $('loginError').hidden = !errMsg;
     if (errMsg) $('loginError').textContent = errMsg;
     setTimeout(() => $('tokenInput').focus(), 50);
@@ -269,6 +311,10 @@
     const cur = document.documentElement.getAttribute('data-theme');
     applyTheme(cur === 'dark' ? 'light' : 'dark');
   });
+  $('btnToggleLoginToken').addEventListener('click', () => {
+    const input = $('tokenInput');
+    setTokenVisible(input, $('btnToggleLoginToken'), input.type === 'password');
+  });
 
   /* ==================== 页面切换 ==================== */
   const PAGES = ['dashboard', 'rules', 'logs', 'audit', 'test', 'settings'];
@@ -289,6 +335,10 @@
   }
   $('navToggle').addEventListener('click', () => {
     setMenu($('navToggle').getAttribute('aria-expanded') !== 'true');
+  });
+  document.addEventListener('click', ev => {
+    if ($('navToggle').getAttribute('aria-expanded') !== 'true') return;
+    if (!$('sidebar').contains(ev.target)) setMenu(false);
   });
   window.addEventListener('keydown', ev => {
     if (ev.key === 'Escape' && $('navToggle').getAttribute('aria-expanded') === 'true') {
@@ -320,7 +370,13 @@
   }
   $('tabs').addEventListener('click', ev => {
     const t = ev.target.closest('.tab');
-    if (t) switchPage(t.dataset.page);
+    if (!t) return;
+    const keyboard = ev.detail === 0;
+    switchPage(t.dataset.page);
+    if (keyboard && window.matchMedia('(max-width: 920px)').matches) {
+      const h1 = document.querySelector('#page-' + t.dataset.page + ' h1');
+      if (h1) { h1.tabIndex = -1; h1.focus({ preventScroll: true }); }
+    }
   });
   window.addEventListener('hashchange', () => {
     const p = hashPage();
@@ -328,62 +384,87 @@
   });
   /* ==================== 概览 ==================== */
   let dashboardRequest = 0;
+  let todayRequest = 0;
+  let dashboardLoading = false;
+  function renderTodayStats(today, failed = false) {
+    const todayRows = [['今日请求', today?.requests], ['今日告警', today?.alerts], ['今日 token', today?.tokens_total]];
+    $('todaySub').textContent = !failed && today ? 'UTC 自然日统计' : 'UTC 自然日统计 · 今日统计暂时获取失败';
+    $('todayKpis').innerHTML = todayRows.map(([k, v]) =>
+      `<div class="today-kpi"><span>${k}</span><strong>${!failed && today ? fmtNum(v) : '—'}</strong></div>`).join('');
+  }
   async function loadDashboard() {
-    const request = ++dashboardRequest;
-    let status, today;
+    if (dashboardLoading) return;
+    dashboardLoading = true;
     try {
-      [status, today] = await Promise.all([api('/status'), api('/stats/today')]);
+      await runDashboardLoad();
+    } finally {
+      dashboardLoading = false;
+    }
+  }
+  async function runDashboardLoad() {
+    const request = ++dashboardRequest;
+    const tReq = ++todayRequest;
+    const statusPromise = api('/status');
+    const todayPromise = api('/stats/today');
+    todayPromise.then(today => {
+      if (tReq === todayRequest && today) renderTodayStats(today, false);
+    }, () => {
+      if (tReq === todayRequest) renderTodayStats(null, true);
+    });
+
+    let status;
+    try {
+      status = await statusPromise;
     } catch (err) {
       if (request !== dashboardRequest) return;
-      $('gateway').className = 'panel gateway issue';
-      $('gatewayState').textContent = '无法获取网关状态';
-      $('gatewayNote').textContent = '统计可能已过期，稍后将自动重试。';
-      $('topStatus').className = 'status bad';
-      $('topStatus').textContent = '状态未知';
-      $('btnPause').hidden = $('btnResume').hidden = true;
+      if (err?.message !== 'unauthorized') {
+        $('gateway').className = 'panel gateway issue';
+        $('gatewayState').textContent = '无法获取网关状态';
+        $('gatewayNote').textContent = '网关状态请求失败，稍后将自动重试。';
+        const badge = $('gatewayBadge');
+        badge.textContent = '状态未知';
+        badge.className = 'status-pill bad';
+        setServiceStatus('bad', '连接异常', '异常', '无法连接网关状态接口');
+        $('btnPause').hidden = $('btnResume').hidden = true;
+      }
       throw err;
     }
-    if (request !== dashboardRequest) return;
+    if (request !== dashboardRequest || !status) return;
     const paused = !!status.paused;
     const issue = paused || !status.upstream_target;
     $('gateway').className = 'panel gateway ' + (issue ? 'issue' : 'ready');
     $('gatewayState').textContent = paused ? '脱敏已暂停' : status.upstream_target ? '脱敏已启用' : '尚未配置上游';
     $('gatewayNote').textContent = paused ? '请求将直接透传，敏感信息不会被替换。'
       : status.upstream_target ? '按当前规则处理请求，告警放行的内容将保留原文。' : '请前往设置填写上游目标地址。';
+    const gwBadge = $('gatewayBadge');
+    gwBadge.textContent = paused ? '纯透传' : status.upstream_target ? '保护中' : '待配置';
+    gwBadge.className = 'status-pill ' + (issue ? 'warn' : 'ok');
     $('btnPause').hidden = paused;
     $('btnResume').hidden = !paused;
     $('updatedAt').textContent = '更新于 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
     const c = status.counters || {};
     $('statCards').innerHTML = [
-      ['请求总数', c.requests, 'pulse'], ['已脱敏', c.masked, 'shield'], ['已还原', c.restored, 'return'],
-      ['已阻断', c.blocked, 'stop'], ['透传', c.bypassed, 'arrow'], ['错误', c.errors, 'alert'],
-    ].map(([k, v, icon]) =>
-      `<div class="card"><div class="k"><svg class="ico" aria-hidden="true"><use href="#i-${icon}"/></svg>${k}</div>
-       <div class="v">${Number(v ?? 0).toLocaleString('zh-CN')}</div></div>`).join('');
+      ['请求总数', c.requests, 'pulse', 'accent'], ['已脱敏', c.masked, 'shield', 'ok'], ['已还原', c.restored, 'return', 'accent'],
+      ['已阻断', c.blocked, 'stop', 'danger'], ['透传', c.bypassed, 'arrow', 'muted'], ['错误', c.errors, 'alert', 'danger'],
+    ].map(([k, v, icon, tone]) =>
+      `<div class="card tone-${tone}"><div class="k"><span class="card-icon"><svg class="ico" aria-hidden="true"><use href="#i-${icon}"/></svg></span>${k}</div>
+       <div class="v">${fmtNum(v)}</div></div>`).join('');
 
-    $('statusTable').innerHTML = [
-      ['监听', status.bind + ':' + status.port],
-      ['上游', status.upstream_target || '（未配置）'],
-      ['脱敏状态', status.paused ? '已暂停（纯透传）' : '运行中'],
-      ['fail-closed', status.fail_closed ? '开启' : '关闭'],
-      ['配置版本', status.config_version],
-      ['活跃会话', status.sessions],
-    ].map(([k, v]) => `<tr><td>${esc(k)}</td><td class="mono">${esc(v)}</td></tr>`).join('');
-
-    const todayTable = $('todayTable');
-    if (todayTable) {
-      todayTable.innerHTML = [
-        ['今日请求', today.requests],
-        ['今日告警', today.alerts],
-        ['今日 token', today.tokens_total],
-      ].map(([k, v]) => `<tr><td>${esc(k)}</td><td class="mono">${esc(v == null ? 0 : v)}</td></tr>`).join('');
-    }
-
-    const el = $('topStatus');
-    el.textContent = paused ? '脱敏已暂停' : status.upstream_target ? '脱敏已启用' : '未配置上游';
-    el.className = 'status ' + (issue ? 'bad' : 'ok');
+    const upstream = status.upstream_target || '';
+    const statusRows = [
+      ['监听', `<span class="mono">${esc((status.bind || '') + ':' + (status.port ?? '—'))}</span>`],
+      ['上游', `<div class="upstream-cell">${upstream ? `<span class="mono" title="${esc(upstream)}">${esc(upstream)}</span>` : '<span class="warn-text">未配置</span>'}<button type="button" class="link-btn" data-go-settings>${upstream ? '修改' : '去配置'}</button></div>`],
+      ['fail-closed', `<span class="status-pill ${status.fail_closed ? 'ok' : 'warn'}">${status.fail_closed ? '已开启' : '已关闭'}</span>`],
+      ['配置版本', `<span class="mono">${esc(status.config_version ?? '—')}</span>`],
+      ['活跃会话', `<span class="mono">${esc(fmtNum(status.sessions))}</span>`],
+    ];
+    $('statusTable').innerHTML = statusRows.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join('');
+    setServiceStatus('ok', '服务在线', '在线', paused ? '服务在线；脱敏当前已暂停' : status.upstream_target ? '服务在线；脱敏保护运行中' : '服务在线；尚未配置上游');
   }
   loaders.dashboard = loadDashboard;
+  $('statusTable').addEventListener('click', ev => {
+    if (ev.target.closest('[data-go-settings]')) switchPage('settings');
+  });
 
   $('btnPause').addEventListener('click', () => {
     if (!confirm('暂停后，请求将直接透传，可能包含敏感原文。确定暂停脱敏？')) return;
@@ -409,103 +490,202 @@
   // ⚠️ 必须与服务端 default_builtin_rules() 保持一致（控制台「恢复默认」按这个来）
   const RULE_DEFAULT_ON = ['API_KEY', 'CARD', 'CONNSTR', 'EMAIL', 'IDCARD', 'LANDLINE', 'PHONE', 'SSH_PUBKEY', 'TG_BOT_TOKEN'];
 
-  // 事件委托只注册一次（放在 IIFE 顶层）—— 早期写在 loadRules() 里，
-  // 而 loadRules 会被反复调用，每次都新建箭头函数、无法被去重，
-  // 于是监听器不断累积：切一个开关打 N 次 PATCH、弹 N 个 toast。
-  $('ruleToggles').addEventListener('change', async ev => {
-    const cb = ev.target.closest('input[data-rule]');
-    if (!cb) return;
-    const item = cb.closest('.rule-item');
-    item.classList.toggle('on', cb.checked);
-    try {
-      const cfg = await patch(['mask', 'builtin_rules', cb.dataset.rule], cb.checked);
-      renderRuleSummary(cfg.mask.builtin_rules || {});
-      toast(`${cb.dataset.rule} 已${cb.checked ? '开启' : '关闭'}`);
-    } catch (e) {
-      cb.checked = !cb.checked;
-      item.classList.toggle('on', cb.checked);
-      toast('保存失败：' + e.message, true);
-    }
-  });
-
-  // 规则三态：mask / warn / block
-  $('ruleToggles').addEventListener('change', async ev => {
-    const sel = ev.target.closest('select[data-action]');
-    if (!sel) return;
-    const key = sel.dataset.action;
-    const action = sel.value;
-    try {
-      const cfg = await patch(['mask', 'rule_actions', key], action);
-      applyRuleActionClasses(cfg.mask.rule_actions || {});
-      toast(`${key} 处置已改为 ${action === 'mask' ? '脱敏' : action === 'warn' ? '告警（明文上行）' : '阻断'}`);
-    } catch (e) {
-      toast('保存失败：' + e.message, true);
-      loadRules();
-    }
-  });
-  $('ruleToggles').addEventListener('click', ev => {
-    if (ev.target.closest('select[data-action]')) ev.stopPropagation();
-  });
-
-  function applyRuleActionClasses(actions) {
-    document.querySelectorAll('select[data-action]').forEach(sel => {
-      const a = actions[sel.dataset.action] || 'mask';
-      sel.value = a;
-      sel.classList.toggle('warn', a === 'warn');
-      sel.classList.toggle('block', a === 'block');
-    });
-  }
-
-  function renderRuleSummary(rules) {
-    const keys = Object.keys(rules);
-    const n = keys.filter(k => rules[k]).length;
-    $('ruleSummary').textContent = `已开启 ${n} / ${keys.length}`;
-  }
-
   const ruleGroups = [
     ['身份与联系方式', ['EMAIL','IDCARD','HKID','LANDLINE','PHONE','PLATE','USCC']],
     ['凭据与密钥', ['API_KEY','ACCESS_KEY','CONNSTR','JWT','PRIVATE_KEY','SECRET','SSH_PUBKEY','TG_BOT_TOKEN','TOKEN']],
     ['网络地址', ['IP_INTERNAL','IP_PRIVATE','IP_PUBLIC','IPV6_PRIVATE','IPV6_PUBLIC','MAC']],
     ['金融信息', ['CARD','IBAN']],
   ];
+  const ruleCache = { rules: {}, actions: {} };
+  const rulePending = new Set();
+  const ruleErrors = {};
+  let ruleBulkBusy = false;
+  let rulesLoaded = false;
+  let rulesLoadSeq = 0;
+  let rulePatchEpoch = 0;
+  const ruleFilter = { q: '', state: 'all' };
+  const actionLabel = a => a === 'warn' ? '告警（明文上行）' : a === 'block' ? '阻断' : '脱敏';
+
   let allowDirty = false;
   $('allowValues').addEventListener('input', () => {
     allowDirty = true;
     $('allowSummary').textContent = '白名单有未保存的更改';
   });
 
-  async function loadRules() {
-    const cfg = await api('/config');
-    const rules = cfg.mask.builtin_rules || {};
-    const actions = cfg.mask.rule_actions || {};
-    const keys = Object.keys(rules).sort();
+  function renderRuleSummary(rules = ruleCache.rules) {
+    const keys = Object.keys(rules);
+    const n = keys.filter(k => rules[k]).length;
+    $('ruleSummary').textContent = `已开启 ${n} / ${keys.length}`;
+  }
 
-    function ruleRow(k) {
+  function renderBuiltinRules(focusTarget) {
+    // 优先保持用户当前实际聚焦的控件（例如后来聚焦到规则 B），只有焦点因本次禁用丢失时才回到 fallback。
+    const active = document.activeElement;
+    let restoreTarget = focusTarget || null;
+    if (active && active !== document.body && $('ruleToggles').contains(active)) {
+      if (active.dataset.rule) restoreTarget = { type: 'rule', key: active.dataset.rule };
+      else if (active.dataset.action) restoreTarget = { type: 'action', key: active.dataset.action };
+      else restoreTarget = null;
+    } else if (active && active !== document.body) {
+      restoreTarget = null;
+    }
+    const q = ruleFilter.q.trim().toLowerCase();
+    const allKeys = Object.keys(ruleCache.rules).sort();
+    const visible = k => {
+      const name = (RULE_LABELS[k] || k) + ' ' + k;
+      if (q && !name.toLowerCase().includes(q)) return false;
+      if (ruleFilter.state === 'on') return !!ruleCache.rules[k];
+      if (ruleFilter.state === 'off') return !ruleCache.rules[k];
+      return true;
+    };
+
+    const ruleRow = k => {
       const name = RULE_LABELS[k] || k;
-      const action = actions[k] || 'mask';
-      return `<div class="rule-item ${rules[k] ? 'on' : ''}" title="${esc(name)}（${esc(k)}）">
+      const action = ruleCache.actions[k] || 'mask';
+      const on = !!ruleCache.rules[k];
+      const busy = !rulesLoaded || ruleBulkBusy || rulePending.has(k);
+      const actionTitle = on ? `处置方式：${actionLabel(action)}` : '规则已关闭：当前处置作为预设保存，开启后生效';
+      return `<div class="rule-item ${on ? 'on' : ''} ${busy ? 'pending' : ''}" title="${esc(name)}（${esc(k)}）" aria-busy="${busy}">
         <label class="rule-main">
-        <input type="checkbox" data-rule="${esc(k)}" ${rules[k] ? 'checked' : ''}/>
-        <span class="rule-text">
-          <span class="rule-name">${esc(name)}</span>
-          <span class="rule-key">${esc(k)}</span>
-        </span>
+          <input type="checkbox" class="rule-switch" data-rule="${esc(k)}" ${on ? 'checked' : ''} ${busy ? 'disabled' : ''} aria-label="启用 ${esc(name)}" />
+          <span class="rule-text"><span class="rule-name">${esc(name)}</span><span class="rule-key">${esc(k)}</span></span>
         </label>
         <select class="rule-select ${action === 'warn' ? 'warn' : action === 'block' ? 'block' : ''}"
-          data-action="${esc(k)}" aria-label="${esc(name)}处置方式" title="处置方式">
+          data-action="${esc(k)}" aria-label="${esc(name)}处置方式" title="${esc(actionTitle)}" ${busy ? 'disabled' : ''}>
           <option value="mask" ${action === 'mask' ? 'selected' : ''}>脱敏</option>
           <option value="warn" ${action === 'warn' ? 'selected' : ''}>告警</option>
           <option value="block" ${action === 'block' ? 'selected' : ''}>阻断</option>
         </select>
+        ${ruleErrors[k] ? `<p class="rule-error" role="alert">${esc(ruleErrors[k])}</p>` : ''}
       </div>`;
-    }
+    };
+
     const known = new Set(ruleGroups.flatMap(([, group]) => group));
-    const groups = [...ruleGroups, ['其他', keys.filter(k => !known.has(k))]];
-    $('ruleToggles').innerHTML = groups.map(([title, group]) => {
-      const rows = group.filter(k => keys.includes(k));
-      return rows.length ? `<section class="rule-group"><h3>${title}</h3><div class="rule-grid">${rows.map(ruleRow).join('')}</div></section>` : '';
+    const groups = [...ruleGroups, ['其他', allKeys.filter(k => !known.has(k))]];
+    const html = groups.map(([title, group]) => {
+      const rows = group.filter(k => allKeys.includes(k) && visible(k));
+      return rows.length ? `<section class="rule-group"><h3>${title}<span class="hint">(${rows.length})</span></h3><div class="rule-grid">${rows.map(ruleRow).join('')}</div></section>` : '';
     }).join('');
-    renderRuleSummary(rules);
+    $('ruleToggles').innerHTML = html || emptyBox('没有符合当前搜索或筛选条件的规则');
+
+    renderRuleSummary();
+    const warnCount = Object.values(ruleCache.actions).filter(a => a === 'warn').length;
+    $('ruleWarnBanner').hidden = warnCount === 0;
+    const bulkBusy = !rulesLoaded || ruleBulkBusy || rulePending.size > 0;
+    $('btnRulesAll').disabled = bulkBusy;
+    $('btnRulesDefault').disabled = bulkBusy;
+
+    if (restoreTarget) {
+      const sel = restoreTarget.type === 'rule' ? `input[data-rule="${CSS.escape(restoreTarget.key)}"]` : `select[data-action="${CSS.escape(restoreTarget.key)}"]`;
+      const el = $('ruleToggles').querySelector(sel);
+      if (el && !el.disabled) el.focus({ preventScroll: true });
+    }
+  }
+
+  // 事件委托只注册一次，避免重复 loadRules 累积监听器。
+  $('ruleToggles').addEventListener('change', async ev => {
+    const cb = ev.target.closest('input[data-rule]');
+    const sel = ev.target.closest('select[data-action]');
+    if (cb) {
+      const key = cb.dataset.rule;
+      const next = cb.checked;
+      if (ruleBulkBusy || rulePending.has(key)) return;
+      const prev = !!ruleCache.rules[key];
+      rulePending.add(key);
+      delete ruleErrors[key];
+      ruleCache.rules[key] = next;
+      const focusTarget = { type: 'rule', key };
+      renderBuiltinRules(focusTarget);
+      let msg = '', err = false;
+      try {
+        const cfg = await patch(['mask', 'builtin_rules', key], next);
+        rulePatchEpoch++;
+        const applied = cfg?.mask?.builtin_rules && key in cfg.mask.builtin_rules ? !!cfg.mask.builtin_rules[key] : next;
+        ruleCache.rules[key] = applied;
+        msg = applied !== next ? `${key} 的开关状态已按服务端结果同步为「${applied ? '开启' : '关闭'}」` : `${RULE_LABELS[key] || key} 已${applied ? '开启' : '关闭'}`;
+        err = applied !== next;
+      } catch (e) {
+        ruleCache.rules[key] = prev;
+        if (e.message === 'unauthorized') { msg = 'unauthorized'; err = false; }
+        else { ruleErrors[key] = '保存失败：' + e.message; msg = '保存失败：' + e.message; err = true; }
+      } finally {
+        rulePending.delete(key);
+        renderBuiltinRules(focusTarget);
+      }
+      toast(msg, err);
+      return;
+    }
+    if (sel) {
+      const key = sel.dataset.action;
+      const action = sel.value;
+      if (ruleBulkBusy || rulePending.has(key)) return;
+      const prev = ruleCache.actions[key] || 'mask';
+      rulePending.add(key);
+      delete ruleErrors[key];
+      ruleCache.actions[key] = action;
+      const focusTarget = { type: 'action', key };
+      renderBuiltinRules(focusTarget);
+      let msg = '', kind = false;
+      try {
+        const cfg = await patch(['mask', 'rule_actions', key], action);
+        rulePatchEpoch++;
+        const returnedActions = cfg?.mask?.rule_actions || {};
+        const actual = Object.prototype.hasOwnProperty.call(returnedActions, key) ? (returnedActions[key] || 'mask') : 'mask';
+        ruleCache.actions[key] = actual;
+        if (actual !== action) {
+          msg = `${key} 的处置已由服务端调整为「${actionLabel(actual)}」`;
+          kind = 'warn';
+        } else {
+          msg = `${key} 处置已改为 ${actionLabel(actual)}`;
+          kind = actual === 'warn' ? 'warn' : false;
+        }
+      } catch (e) {
+        ruleCache.actions[key] = prev;
+        if (e.message === 'unauthorized') { msg = 'unauthorized'; kind = false; }
+        else { ruleErrors[key] = '保存失败：' + e.message; msg = '保存失败：' + e.message; kind = true; }
+      } finally {
+        rulePending.delete(key);
+        renderBuiltinRules(focusTarget);
+      }
+      toast(msg, kind);
+    }
+  });
+  $('ruleToggles').addEventListener('click', ev => {
+    if (ev.target.closest('select[data-action]')) ev.stopPropagation();
+  });
+
+  $('ruleSearch').addEventListener('input', ev => {
+    ruleFilter.q = ev.target.value;
+    renderBuiltinRules(false);
+  });
+  $('ruleStateFilter').addEventListener('click', ev => {
+    const btn = ev.target.closest('[data-rule-state]');
+    if (!btn) return;
+    ruleFilter.state = btn.dataset.ruleState;
+    $('ruleStateFilter').querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+    renderBuiltinRules(false);
+  });
+
+  async function loadRules() {
+    const seq = ++rulesLoadSeq;
+    const epoch = rulePatchEpoch;
+    rulesLoaded = false;
+    renderBuiltinRules(false);
+    const cfg = await api('/config');
+    if (seq !== rulesLoadSeq) return;
+    // 期间发生过本地 PATCH：该 GET 可能取自旧快照，稍后重新拉取，避免回盖新状态。
+    if (epoch !== rulePatchEpoch || rulePending.size || ruleBulkBusy) {
+      setTimeout(() => {
+        if (seq !== rulesLoadSeq || currentPage !== 'rules') return;
+        loadRules().catch(e => toast(e.message, true));
+      }, 180);
+      return;
+    }
+    Object.keys(ruleErrors).forEach(k => { delete ruleErrors[k]; });
+    ruleCache.rules = Object.assign({}, cfg.mask.builtin_rules || {});
+    ruleCache.actions = Object.assign({}, cfg.mask.rule_actions || {});
+    rulesLoaded = true;
+    renderBuiltinRules(false);
     if (!allowDirty) {
       const vals = cfg.mask.allow_values || [];
       $('allowValues').value = vals.join('\n');
@@ -530,30 +710,35 @@
     } catch (e) { toast('保存失败：' + e.message, true); }
   });
 
-  $('btnRulesDefault').addEventListener('click', async () => {
-    if (!confirm('把所有内置规则恢复为默认开关状态？')) return;
+  async function runBulkRules(next, okText) {
+    if (!rulesLoaded || ruleBulkBusy || rulePending.size) return;
+    ruleBulkBusy = true;
+    renderBuiltinRules(false);
     try {
-      const cfg = await api('/config');
-      const cur = cfg.mask.builtin_rules || {};
-      const next = {};
-      Object.keys(cur).forEach(k => { next[k] = RULE_DEFAULT_ON.includes(k); });
-      await patch(['mask', 'builtin_rules'], next);
-      toast('已恢复默认');
-      loadRules();
-    } catch (e) { toast(e.message, true); }
+      const cfg = await patch(['mask', 'builtin_rules'], next);
+      ruleCache.rules = Object.assign({}, cfg?.mask?.builtin_rules || next);
+      rulePatchEpoch++;
+      toast(okText);
+    } catch (e) {
+      if (e.message !== 'unauthorized') toast(e.message, true);
+    } finally {
+      ruleBulkBusy = false;
+      renderBuiltinRules(false);
+    }
+  }
+
+  $('btnRulesDefault').addEventListener('click', () => {
+    if (!confirm('把所有内置规则恢复为默认开关状态？')) return;
+    const next = {};
+    Object.keys(ruleCache.rules).forEach(k => { next[k] = RULE_DEFAULT_ON.includes(k); });
+    runBulkRules(next, '已恢复默认');
   });
 
-  $('btnRulesAll').addEventListener('click', async () => {
+  $('btnRulesAll').addEventListener('click', () => {
     if (!confirm('开启全部内置规则？误报率会上升（车牌 / 公网 IP / 私网 IP 等）。')) return;
-    try {
-      const cfg = await api('/config');
-      const cur = cfg.mask.builtin_rules || {};
-      const next = {};
-      Object.keys(cur).forEach(k => { next[k] = true; });
-      await patch(['mask', 'builtin_rules'], next);
-      toast('已开启全部规则');
-      loadRules();
-    } catch (e) { toast(e.message, true); }
+    const next = {};
+    Object.keys(ruleCache.rules).forEach(k => { next[k] = true; });
+    runBulkRules(next, '已开启全部规则');
   });
 
   /* ==================== 规则：密钥前缀 ==================== */
@@ -561,7 +746,7 @@
     const prefixes = cfg.mask.secret_prefixes || [];
     $('prefixList').innerHTML = prefixes.length
       ? prefixes.map(p => `<span class="chip"><span class="chip-text mono">${esc(p)}</span>
-            <button data-del-prefix="${esc(p)}" aria-label="删除">×</button></span>`).join('')
+            <button data-del-prefix="${esc(p)}" aria-label="删除前缀 ${esc(p)}" title="删除前缀 ${esc(p)}">×</button></span>`).join('')
       : '<span class="hint">未配置前缀规则</span>';
   }
 
@@ -580,6 +765,9 @@
     } catch (e) { toast(e.message, true); }
   });
 
+  $('newPrefix').addEventListener('keydown', ev => {
+    if (ev.key === 'Enter') { ev.preventDefault(); $('btnAddPrefix').click(); }
+  });
   $('prefixList').addEventListener('click', async ev => {
     const b = ev.target.closest('button[data-del-prefix]');
     if (!b) return;
@@ -763,7 +951,7 @@
       <div class="cw-addbox">
         <div class="cw-addbox-title">向「${esc(label)}」添加敏感词</div>
         <textarea data-cw-addwords rows="2" spellcheck="false"
-          placeholder="每行一个词（也支持逗号 / 顿号 / 空格分隔）。以 re: 开头则按正则处理。"></textarea>
+          aria-label="添加敏感词到 ${esc(label)}" placeholder="每行一个词（也支持逗号 / 顿号 / 空格分隔）。以 re: 开头则按正则处理。"></textarea>
         <div class="cw-addbox-actions">
           <button class="btn btn-primary btn-sm" data-cw-addok>添加到「${esc(label)}」</button>
           <span class="hint" data-cw-addhint></span>
@@ -771,7 +959,7 @@
       </div>
 
       <div class="cw-bar">
-        <input class="cw-search" data-cw-search placeholder="在该分组内搜索…" value="${esc(cw.search)}" />
+        <input class="cw-search" data-cw-search aria-label="在该分组内搜索敏感词" placeholder="在该分组内搜索…" value="${esc(cw.search)}" />
         <label class="switch-inline">
           <input type="checkbox" data-cw-onlydisabled ${cw.onlyDisabled ? 'checked' : ''} /> 仅显示已停用
         </label>
@@ -785,13 +973,13 @@
           const wholeApplicable = isAsciiWord(w) && !singleChar;
           const wholeCell = !wholeApplicable
             ? `<span class="hint" title="${singleChar ? '单字词自动加边界' : '整词匹配仅对 ASCII 词有效'}">—</span>`
-            : `<input type="checkbox" data-cw-whole="${esc(w)}" ${m.whole.has(w) ? 'checked' : ''} />`;
+            : `<input type="checkbox" data-cw-whole="${esc(w)}" aria-label="整词匹配：${esc(w)}" ${m.whole.has(w) ? 'checked' : ''} />`;
           return `<tr>
             <td class="cw-word">${esc(w)}</td>
             <td class="mono cmp-tok">{{${esc(safeLabel(label))}_xxxxxx}}</td>
             <td>${wholeCell}</td>
-            <td><input type="checkbox" data-cw-word="${esc(w)}" ${on ? 'checked' : ''} /></td>
-            <td><button class="btn btn-sm btn-icon" data-cw-del="${esc(w)}" aria-label="删除">✕</button></td>
+            <td><input type="checkbox" data-cw-word="${esc(w)}" aria-label="启用敏感词：${esc(w)}" ${on ? 'checked' : ''} /></td>
+            <td><button class="btn btn-sm btn-icon" data-cw-del="${esc(w)}" aria-label="删除敏感词：${esc(w)}" title="删除 ${esc(w)}">✕</button></td>
           </tr>`;
         }).join('')}</tbody></table>`
         : `<div class="cw-empty">${all.length ? '没有符合筛选条件的词' : '该分组下还没有词 —— 用上面的输入框添加'}</div>`}
@@ -1286,7 +1474,7 @@
     const parts = [];
     const orig = e.dialog || '';
     const up = e.masked_dialog || '';
-    const title = response ? '↓ Response · 响应' : paired ? '↑ Request · 请求' : '对话对照';
+    const title = response ? '响应报文' : paired ? '请求报文' : '对话对照';
     const column = (name, text, hits, tone) => `<div class="cmp2-col">
       <div class="cmp2-head"><span class="cmp2-title cmp2-title-${tone}">${name}</span></div>
       <pre class="cmp2-pre">${text ? highlight(text, hits) : '未采集'}</pre></div>`;
@@ -1423,10 +1611,7 @@
     if (resp?.unresolved_samples?.length) notes.push(`未还原占位符：${resp.unresolved_samples.join('、')}`);
     const tabs = Object.entries(sections).map(([key, label]) =>
       `<button data-section="${key}" aria-pressed="${log.section === key}">${label}</button>`).join('');
-    const panel = (key, content) => {
-      const visible = log.section === key || (log.section === 'overview' && ['request', 'response'].includes(key));
-      return `<div data-panel="${key}" ${visible ? '' : 'hidden'}>${content}</div>`;
-    };
+    const panel = (key, content) => `<div data-panel="${key}" ${log.section === key ? '' : 'hidden'}>${content}</div>`;
     const request = req ? dialogHtml(req, true) : emptyBox('未记录请求正文');
     const response = resp ? dialogHtml(resp, true) : emptyBox(pendingRequest(r) ? '等待上游响应…' : '未记录响应正文');
     const mapping = req && (req.new_count || req.reused_count)
@@ -1444,6 +1629,22 @@
       const ms = Math.max(0, (at - r.started_at) * 1000);
       return `<li><time title="${esc(fmtTs(at))}">+${latency(ms)}</time>${esc(label)}</li>`;
     }).join('');
+    const alertCount = Number(r.warning_count || 0) + Number(r.unresolved_count || 0);
+    const overviewCards = [
+      ['处理动作', r.action || '—', false],
+      ['脱敏次数', tokens(r.mask_count), false],
+      ['还原次数', tokens(r.restore_count), false],
+      ['告警 / 未还原', `${fmtNum(r.warning_count)} / ${fmtNum(r.unresolved_count)}`, alertCount > 0],
+    ];
+    const overview = `<div class="req-overview">
+      <div class="overview-grid">${overviewCards.map(([k, v, alert]) =>
+        `<div class="overview-item ${alert ? 'alert' : ''}"><span>${k}</span><strong>${esc(v)}</strong></div>`).join('')}</div>
+      <div class="overview-actions">
+        <button type="button" class="btn btn-sm" data-jump-section="request">查看请求报文</button>
+        <button type="button" class="btn btn-sm" data-jump-section="response">查看响应报文</button>
+        <button type="button" class="btn btn-sm" data-jump-section="hits">查看命中明细</button>
+      </div>
+    </div>`;
     return `<header class="d-head">
       <div class="d-head-main">${requestStatus(r)} <span class="d-method">${esc(r.method)}</span>
         <span class="d-path">${esc(r.path)}</span></div>
@@ -1452,10 +1653,11 @@
     ${notes.length ? `<div class="d-note"><div class="note warn">${notes.map(esc).join(' · ')}</div></div>` : ''}
     <div class="req-metrics">${metrics.map(([k, v]) => `<div>${k}<b>${esc(v)}</b></div>`).join('')}</div>
     ${usageHtml(r)}
-    <div class="req-caption"><span>${esc(r.action)} · 脱敏 ${tokens(r.mask_count)} · 还原 ${tokens(r.restore_count)}</span>
+    <div class="req-caption"><span>报文、命中与映射详情见下方分区</span>
       <button class="btn btn-sm" data-copy-request title="${esc(r.request_id)}">复制请求 ID</button>
       <span class="mono" data-request-id hidden>${esc(r.request_id)}</span></div>
     <div class="segments req-sections" role="group" aria-label="请求详情分区">${tabs}</div>
+    ${panel('overview', overview)}
     ${panel('request', request + headersHtml(headers))}
     ${panel('response', response)}
     ${panel('hits', mapping + (hits || emptyBox('没有命中明细')))}
@@ -1541,6 +1743,12 @@
     }
     return params.join('&');
   }
+  function syncRequestFilterBadge() {
+    const n = requestFields.slice(1).filter(k => requestField(k).value.trim()).length;
+    $('requestFilterCount').hidden = n === 0;
+    $('requestFilterCount').textContent = String(n);
+    $('requestMore').title = n ? `已启用 ${n} 项高级筛选` : '展开高级筛选';
+  }
   function resetLogs() {
     clearTimeout(logSearchTimer);
     log.q = $('logSearch').value;
@@ -1551,8 +1759,7 @@
     $('logDetail').innerHTML = '';
     $('logMeta').textContent = '';
     $('page-logs').classList.remove('show-detail');
-    const n = requestFields.slice(1).filter(k => requestField(k).value.trim()).length;
-    $('requestMore').textContent = n ? `筛选 (${n})` : '筛选';
+    syncRequestFilterBadge();
     return loadLogs({ target: { cursor: null, page: 1, stack: [] } }).catch(e => {
       $('logList').innerHTML = emptyBox('加载失败，请刷新重试');
       toast(e.message, true);
@@ -1560,6 +1767,10 @@
   }
   function switchLogView(requests) {
     log.requests = requests; log.gen = null;
+    $('logPageTitle').textContent = requests ? '请求日志' : '事件日志';
+    $('logPageSub').textContent = requests
+      ? '按请求查看脱敏、还原与缓存用量，或切换到单条事件。'
+      : '按单条脱敏、还原、阻断或透传事件检查处理结果。';
     $('requestMode').setAttribute('aria-pressed', String(requests));
     $('eventMode').setAttribute('aria-pressed', String(!requests));
     $('requestState').hidden = $('requestMore').hidden = !requests;
@@ -1768,12 +1979,11 @@
     const box = $('logDetail');
     if (ev.target.closest('[data-copy-request]')) return copyFrom(box.querySelector('[data-request-id]'), ev.target);
     const tab = ev.target.closest('[data-section]');
-    if (tab) {
-      log.section = tab.dataset.section;
-      box.querySelectorAll('[data-section]').forEach(el => el.setAttribute('aria-pressed', String(el === tab)));
-      box.querySelectorAll('[data-panel]').forEach(el => {
-        el.hidden = log.section !== el.dataset.panel && !(log.section === 'overview' && ['request', 'response'].includes(el.dataset.panel));
-      });
+    const jump = ev.target.closest('[data-jump-section]');
+    if (tab || jump) {
+      log.section = tab ? tab.dataset.section : jump.dataset.jumpSection;
+      box.querySelectorAll('[data-section]').forEach(el => el.setAttribute('aria-pressed', String(el.dataset.section === log.section)));
+      box.querySelectorAll('[data-panel]').forEach(el => { el.hidden = log.section !== el.dataset.panel; });
       return;
     }
     const btn = ev.target.closest('[data-trace-id]');
@@ -2026,40 +2236,71 @@
   /* ==================== 设置 ==================== */
   let settingsDirty = false;
   let settingsRevision = 0;
+  let settingsBusy = false;
+  let settingsSaving = false;
+  let settingsLoaded = false;
+
+  function syncSettingsControls() {
+    const controls = document.querySelectorAll('#page-settings input, #page-settings select, #page-settings button');
+    controls.forEach(el => {
+      if (el.id !== 'retrySettings') el.disabled = settingsBusy || !settingsLoaded;
+    });
+    // 只有重试按钮在加载失败后仍可用。
+    $('retrySettings').disabled = settingsBusy;
+    const btnSave = $('btnSave');
+    btnSave.disabled = settingsBusy || !settingsLoaded || !settingsDirty;
+    btnSave.textContent = settingsSaving ? '保存中…' : '保存配置';
+    $('btnDiscardSettings').hidden = !settingsDirty || settingsBusy || !settingsLoaded;
+    $('settingsSaveBar').classList.toggle('is-sticky', settingsDirty || settingsSaving);
+    $('saveMsg').classList.toggle('dirty', settingsDirty);
+  }
+
   function markSettingsDirty() {
+    if (!settingsLoaded || settingsBusy) return;
     settingsRevision++;
     settingsDirty = true;
     $('saveMsg').textContent = '有未保存的更改';
-    $('saveMsg').classList.add('dirty');
+    syncSettingsControls();
   }
   $('page-settings').addEventListener('input', markSettingsDirty);
   window.addEventListener('beforeunload', ev => {
     if (settingsDirty || allowDirty) { ev.preventDefault(); ev.returnValue = true; }
   });
-  function lockSettings(locked) {
-    document.querySelectorAll('#page-settings input, #page-settings select, #page-settings button').forEach(el => {
-      if (el.id !== 'retrySettings') el.disabled = locked;
-    });
-  }
-  $('retrySettings').addEventListener('click', () => loadSettings().catch(e => toast(e.message, true)));
-  async function loadSettings() {
-    if (settingsDirty) return;
+
+  async function loadSettings(force = false) {
+    if (settingsDirty && !force) { syncSettingsControls(); return; }
     const revision = ++settingsRevision;
-    lockSettings(true);
+    settingsLoaded = false;
+    settingsBusy = true;
+    settingsSaving = false;
+    syncSettingsControls();
     $('retrySettings').hidden = true;
     $('saveMsg').textContent = '正在加载配置…';
     try {
       const cfg = await api('/config');
       if (revision !== settingsRevision || !cfg) return;
       fillSettings(cfg);
-      lockSettings(false);
+      settingsLoaded = true;
+      settingsDirty = false;
+      $('saveMsg').textContent = force ? '已放弃未保存的更改' : '';
     } catch (err) {
       if (revision !== settingsRevision) return;
+      if (err?.message === 'unauthorized') throw err;
       $('retrySettings').hidden = false;
-      $('saveMsg').textContent = '配置加载失败';
+      $('saveMsg').textContent = '配置加载失败，请点击重新加载';
       throw err;
+    } finally {
+      if (revision === settingsRevision) {
+        settingsBusy = false;
+        syncSettingsControls();
+      }
     }
   }
+  $('retrySettings').addEventListener('click', () => loadSettings(true).catch(e => toast(e.message, true)));
+  $('btnDiscardSettings').addEventListener('click', () => {
+    loadSettings(true).then(() => toast('已放弃未保存的更改')).catch(e => toast(e.message, true));
+  });
+
   function fillSettings(cfg) {
     $('upstreamTarget').value = cfg.upstream.target || '';
     $('serverPort').value = cfg.server.port;
@@ -2075,49 +2316,88 @@
     $('traceMaxMb').value = Math.max(1, Math.round((cfg.full_trace_max_bytes || 33554432) / (1024 * 1024)));
     $('traceTotalMb').value = Math.round((cfg.full_trace_total_bytes || 268435456) / (1024 * 1024));
     $('panelToken').value = cfg.panel_token || '';
-    $('saveMsg').textContent = '';
+    syncSettingsControls();
   }
   loaders.settings = loadSettings;
 
   $('btnSave').addEventListener('click', async () => {
-    if ($('btnSave').disabled) return;
-    lockSettings(true);
-    const revision = settingsRevision;
+    if (settingsBusy || !settingsLoaded || !settingsDirty) return;
+    const draft = {
+      upstreamTarget: $('upstreamTarget').value.trim(),
+      serverPort: $('serverPort').value,
+      serverBind: $('serverBind').value.trim(),
+      failClosed: $('failClosed').checked,
+      responseScan: $('responseScan').checked,
+      streamResponse: $('streamResponse').checked,
+      cmdMode: $('cmdMode').value,
+      ipv4SkipNetBroadcast: $('ipv4SkipNetBroadcast').checked,
+      retentionDays: $('retentionDays').value,
+      logMaxRows: $('logMaxRows').value,
+      traceCount: $('traceCount').value,
+      traceMaxMb: $('traceMaxMb').value,
+      traceTotalMb: $('traceTotalMb').value,
+      newTok: $('panelToken').value.trim(),
+    };
+    const retentionDays = Number(draft.retentionDays);
+    if (!Number.isInteger(retentionDays) || retentionDays < 1) {
+      toast('日志保留天数须为 ≥ 1 的整数（0 会按当前时间清理历史日志）', true);
+      $('retentionDays').focus();
+      return;
+    }
+    const revision = ++settingsRevision;
+    settingsBusy = true;
+    settingsSaving = true;
+    syncSettingsControls();
+    $('saveMsg').textContent = '正在保存配置…';
     try {
       const cfg = await api('/config');
       if (revision !== settingsRevision || !cfg) return;
-      cfg.upstream.target = $('upstreamTarget').value.trim();
-      cfg.server.port = parseInt($('serverPort').value, 10) || cfg.server.port;
-      cfg.server.bind = $('serverBind').value.trim() || cfg.server.bind;
-      cfg.fail_closed = $('failClosed').checked;
-      cfg.response_scan = $('responseScan').checked;
-      cfg.stream_response = $('streamResponse').checked;
-      cfg.command_block.mode = $('cmdMode').value;
-      cfg.mask.ipv4_skip_net_broadcast = !!$('ipv4SkipNetBroadcast').checked;
-      cfg.log_retention_days = parseInt($('retentionDays').value, 10) || 7;
-      cfg.log_max_rows = Math.max(0, parseInt($('logMaxRows').value, 10) || 0);
-      cfg.full_trace_count = Math.max(0, parseInt($('traceCount').value, 10) || 0);
-      const traceMaxMb = parseInt($('traceMaxMb').value, 10);
+      const oldToken = cfg.panel_token || '';
+      cfg.upstream.target = draft.upstreamTarget;
+      cfg.server.port = parseInt(draft.serverPort, 10) || cfg.server.port;
+      cfg.server.bind = draft.serverBind || cfg.server.bind;
+      cfg.fail_closed = draft.failClosed;
+      cfg.response_scan = draft.responseScan;
+      cfg.stream_response = draft.streamResponse;
+      cfg.command_block.mode = draft.cmdMode;
+      cfg.mask.ipv4_skip_net_broadcast = !!draft.ipv4SkipNetBroadcast;
+      cfg.log_retention_days = retentionDays;
+      cfg.log_max_rows = Math.max(0, parseInt(draft.logMaxRows, 10) || 0);
+      cfg.full_trace_count = Math.max(0, parseInt(draft.traceCount, 10) || 0);
+      const traceMaxMb = parseInt(draft.traceMaxMb, 10);
       if (traceMaxMb > 0) cfg.full_trace_max_bytes = traceMaxMb * 1024 * 1024;
-      const traceTotalMb = parseInt($('traceTotalMb').value, 10);
+      const traceTotalMb = parseInt(draft.traceTotalMb, 10);
       if (traceTotalMb > 0) cfg.full_trace_total_bytes = traceTotalMb * 1024 * 1024;
-      const newTok = $('panelToken').value.trim();
-      if (newTok && newTok !== cfg.panel_token) cfg.panel_token = newTok;
+      const tokenChanged = !!draft.newTok && draft.newTok !== oldToken;
+      if (tokenChanged) {
+        cfg.panel_token = draft.newTok;
+        tokenSaving = true;
+      }
+
       const r = await api('/config', { method: 'POST', body: JSON.stringify(cfg) });
       if (revision !== settingsRevision || !r) return;
-      const w = (r.warnings || []);
-      toast('已保存' + (w.length ? '（' + w.join('；') + '）' : ''), w.length > 0);
-      if ($('panelToken').value.trim() !== cfg.panel_token) {
-        TOKEN = $('panelToken').value.trim();
+      if (tokenChanged) {
+        TOKEN = draft.newTok;
         localStorage.setItem(LS_TOKEN, TOKEN);
       }
-      if (revision === settingsRevision) {
-        settingsDirty = false;
-        $('saveMsg').classList.remove('dirty');
-        $('saveMsg').textContent = '已保存 ' + new Date().toLocaleTimeString();
+      const w = (r.warnings || []);
+      const suffix = w.length ? '（' + w.join('；') + '）' : tokenChanged ? '，新访问令牌已生效' : '';
+      toast('已保存' + suffix, w.length > 0);
+      settingsDirty = false;
+      $('saveMsg').textContent = '已保存 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
+    } catch (e) {
+      if (e.message !== 'unauthorized') {
+        $('saveMsg').textContent = '保存失败：' + e.message;
+        toast('保存失败：' + e.message, true);
       }
-    } catch (e) { toast('保存失败：' + e.message, true); }
-    finally { if (revision === settingsRevision) lockSettings(false); }
+    } finally {
+      tokenSaving = false;
+      if (revision === settingsRevision) {
+        settingsBusy = false;
+        settingsSaving = false;
+        syncSettingsControls();
+      }
+    }
   });
 
   $('btnRotateToken').addEventListener('click', () => {
@@ -2132,11 +2412,7 @@
   // 令牌默认遮蔽显示（防肩窥 / 投屏泄露），需要复制时再点「显示」
   $('btnToggleToken').addEventListener('click', () => {
     const el = $('panelToken');
-    const show = el.type === 'password';
-    el.type = show ? 'text' : 'password';
-    const btn = $('btnToggleToken');
-    btn.textContent = show ? '隐藏' : '显示';
-    btn.setAttribute('aria-label', show ? '隐藏令牌' : '显示令牌');
+    setTokenVisible(el, $('btnToggleToken'), el.type === 'password');
   });
 
   /* ==================== 启动 ==================== */

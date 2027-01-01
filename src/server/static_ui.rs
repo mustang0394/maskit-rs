@@ -1,4 +1,4 @@
-//! 内嵌 Web UI（M10）：单文件 HTML + 原生 JS（无构建步骤），rust-embed 打包。
+//! 内嵌 Web UI（M10）：HTML + 原生 JS（无构建步骤），rust-embed 打包。
 
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -21,7 +21,7 @@ fn assets_version() -> &'static str {
     static V: once_cell::sync::Lazy<String> = once_cell::sync::Lazy::new(|| {
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
-        for name in ["index.html", "app.js", "style.css"] {
+        for name in ["index.html", "app.js", "style.css", "theme.js"] {
             h.update(name.as_bytes());
             h.update([0u8]);
             match Assets::get(name) {
@@ -51,6 +51,7 @@ fn versioned_html(raw: &[u8]) -> Vec<u8> {
             "/console/style.css\"",
             &format!("/console/style.css?v={v}\""),
         )
+        .replace("/console/theme.js\"", &format!("/console/theme.js?v={v}\""))
         .into_bytes()
 }
 
@@ -105,5 +106,29 @@ fn html(data: Option<Vec<u8>>) -> Response {
         )
             .into_response(),
         None => (StatusCode::NOT_FOUND, "index.html missing").into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_bootstrap_is_external_and_versioned() {
+        let raw = Assets::get("index.html").expect("index.html embedded");
+        let html = String::from_utf8(versioned_html(&raw.data)).unwrap();
+        assert!(
+            html.contains("<script src=\"/console/theme.js?v="),
+            "theme bootstrap must use external script with version: {html}"
+        );
+        assert!(
+            !html.contains("<script>"),
+            "CSP script-src self forbids inline script"
+        );
+        assert!(
+            Assets::get("theme.js").is_some(),
+            "theme.js must be embedded"
+        );
+        assert_eq!(assets_version().len(), 8);
     }
 }
